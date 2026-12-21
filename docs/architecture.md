@@ -99,6 +99,32 @@ A failure (model error, max steps, or user stop) ends with `run.failed` or
 - `runtime/agent_core/ledger.py`: sequence assignment, event fan-out, checkpoints.
 - `runtime/{providers,tools,planner,executor,reviewer}/`: phase 2+ placeholders.
 
+## Remote Control Plane (gRPC)
+
+Phase 2+ introduces a Go control plane that drives the Runtime over gRPC
+server streaming. The contract lives in `proto/agent_runtime.proto` (see
+`proto/README.md`):
+
+```text
+Go API (client)
+   │  AgentRuntime.ExecuteRun(RunRequest) -> stream RunEvent
+   ▼
+Python Agent Runtime (server)
+   │  streams AgentEvent records
+   ▼
+RunEvent = {event_id, run_id, sequence, event_type, step_id, payload, created_at}
+```
+
+- `RunRequest` carries `run_id`, `task_id`, `workspace`, `prompt`, `model`,
+  and `max_steps`; the control plane generates `run_id` so it can correlate
+  persisted records with the stream before the Runtime has seen it.
+- `RunEvent` fields mirror `AgentEvent.to_dict()` exactly, so the JSON blobs
+  the Go side persists and the protobuf on the wire describe the same record.
+- The Runtime owns the full run lifecycle; the control plane forwards and
+  persists events rather than synthesizing lifecycle events itself.
+- Cancellation is best-effort via `CancelRun`, surfacing as a `run.cancelled`
+  event on the stream.
+
 ## Request Lifecycle
 
 1. A frontend creates or resumes a `Session`.

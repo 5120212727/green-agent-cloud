@@ -1,0 +1,108 @@
+// Agent Runtime gRPC contract.
+//
+// This is the stable, language-neutral boundary between the Go control plane
+// and the Python Agent Runtime. The Go API calls the Runtime (server
+// streaming) to execute a run and to cancel one; every event the Runtime
+// emits is a RunEvent whose fields mirror runtime.agent_core.domain.AgentEvent
+// exactly (see docs/architecture.md), so the JSON blobs the Go side persists
+// and the protobuf on the wire describe the same record.
+//
+// Conventions:
+//   - All timestamps are UTC ISO-8601 strings (no protobuf timestamp type),
+//     matching the Runtime's ``datetime.isoformat()`` output.
+//   - ``sequence`` is monotonically increasing within one ``run_id``; a client
+//     resumes/replays by asking for ``sequence > N``.
+//   - ``payload`` is an opaque JSON object (bytes) so the contract does not
+//     need to enumerate every event's fields; the Go side stores it as JSONB.
+//   - Lifecycle events (``run.created``/``run.started``/``run.completed``/
+//     ``run.failed``/``run.cancelled``) are owned by the Runtime, which is
+//     responsible for the full run lifecycle. The control plane must not
+//     synthesize them; it forwards what the Runtime emits.
+
+syntax = "proto3";
+
+package agentruntime.v1;
+
+option go_package = "github.com/5120212727/green-agent-cloud/proto/agentruntime/v1;agentruntimev1";
+
+// AgentRuntime is the remote control surface of the Python Agent Runtime.
+service AgentRuntime {
+  // ExecuteRun starts a run and streams its events back until the run
+  // reaches a terminal state (completed, failed, cancelled, or timeout).
+  // The stream closes with an OK status; a non-OK status means the runtime
+  // itself failed before or while producing the run.
+  rpc ExecuteRun(RunRequest) returns (stream RunEvent);
+
+  // CancelRun requests cancellation of an in-flight run. It returns
+  // immediately; the actual cancellation is observed as a run.cancelled
+  // event on the ExecuteRun stream. Cancelling an unknown or already
+  // finished run is not an error.
+  rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
+}
+
+// RunRequest is everything the control plane supplies to start a run.
+message RunRequest {
+  // Unique run identifier. The control plane generates it so it can correlate
+  // the persisted record with the stream before the Runtime has seen it.
+  string run_id = 1;
+
+  // Identifier of the task this run executes (from the control plane's task
+  // table). Optional for ad-hoc runs.
+  string task_id = 2;
+
+  // Absolute path to the workspace the run operates on.
+  string workspace = 3;
+
+  // The user prompt / instruction text.
+  string prompt = 4;
+
+  // Model name to use. Empty means the runtime's configured default.
+  string model = 5;
+
+  // Upper bound on agent steps. Zero means the runtime default.
+  int32 max_steps = 6;
+}
+
+// RunEvent is one append-only record from a run's ledger. Field names and
+// semantics match runtime.agent_core.domain.AgentEvent.to_dict().
+message RunEvent {
+  // Unique event id (UUID).
+  string event_id = 1;
+
+  // The run this event belongs to; equals RunRequest.run_id.
+  string run_id = 2;
+
+  // Monotonically increasing, run-scoped sequence (1-based).
+  int64 sequence = 3;
+
+  // Event type, e.g. "run.started", "step.started", "tool.called",
+  // "run.completed". See runtime.agent_core.domain.EventType for the set.
+  string event_type = 4;
+
+  // Step this event belongs to, when applicable (may be empty).
+  string step_id = 5;
+
+  // Opaque JSON object with the event's details. Serialized JSON bytes; the
+  // Go side stores this as JSONB without interpreting it.
+  bytes payload = 6;
+
+  // UTC ISO-8601 creation timestamp.
+  string created_at = 7;
+}
+
+// CancelRunRequest identifies the run to cancel.
+message CancelRunRequest {
+  string run_id = 1;
+
+  // Optional, human/machine readable reason recorded alongside the
+  // cancellation (e.g. "user cancelled", "lease expired").
+  string reason = 2;
+}
+
+// CancelRunResponse is empty on success; a non-OK gRPC status signals a
+// transport error. Cancelling an unknown or finished run still returns OK.
+message CancelRunResponse {
+  // Whether the run was found and a cancellation was requested. False when
+  // the run was not known to the runtime (the request itself still succeeds).
+  bool accepted = 1;
+}

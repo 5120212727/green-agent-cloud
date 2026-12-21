@@ -111,6 +111,10 @@ class TestCommandRunner:
         result = run_command("printf '\\xff\\xfe ok'", tmp_path)
         assert result.endswith("ok")
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="POSIX process-group interrupt semantics",
+    )
     def test_interrupt_kills_child(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

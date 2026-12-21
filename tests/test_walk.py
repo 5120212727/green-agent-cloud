@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from agent.walk import is_skipped_rel, walk_files
+from tests.conftest import make_symlink
 
 
 def rels(root: Path, base: str = "") -> list[str]:
@@ -36,8 +36,8 @@ def test_symlinks_are_ignored(project: Path, tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "leak.txt").write_text("x")
-    os.symlink(outside, project / "linkdir")
-    os.symlink(outside / "leak.txt", project / "link.txt")
+    make_symlink(outside, project / "linkdir")
+    make_symlink(outside / "leak.txt", project / "link.txt")
     found = rels(project)
     assert not any("link" in rel for rel in found)
 

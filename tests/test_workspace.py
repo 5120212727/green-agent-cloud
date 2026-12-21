@@ -13,6 +13,7 @@ from agent.workspace import (
     is_inside,
     nearest_existing_ancestor,
 )
+from tests.conftest import make_symlink
 
 
 @pytest.fixture()
@@ -74,10 +75,7 @@ class TestResolveExistingFile:
         self, ws: Workspace
     ) -> None:
         link = ws.root / "broken.txt"
-        try:
-            os.symlink(ws.root / "missing.txt", link)
-        except OSError as error:
-            pytest.skip(f"symlinks unavailable: {error}")
+        make_symlink(ws.root / "missing.txt", link)
         with pytest.raises(WorkspaceError, match="cannot be resolved"):
             ws.resolve_existing_file("broken.txt")
 
@@ -110,19 +108,19 @@ class TestResolveExistingFile:
 
     def test_symlinked_file_outside(self, ws: Workspace) -> None:
         link = ws.root / "link.txt"
-        os.symlink(ws.root.parent / "outside" / "secret.txt", link)
+        make_symlink(ws.root.parent / "outside" / "secret.txt", link)
         with pytest.raises(WorkspaceError, match="resolves outside"):
             ws.resolve_existing_file("link.txt")
 
     def test_symlinked_dir_outside(self, ws: Workspace) -> None:
         link = ws.root / "linkdir"
-        os.symlink(ws.root.parent / "outside", link)
+        make_symlink(ws.root.parent / "outside", link)
         with pytest.raises(WorkspaceError, match="resolves outside"):
             ws.resolve_existing_file("linkdir/secret.txt")
 
     def test_symlink_inside_is_allowed(self, ws: Workspace) -> None:
         link = ws.root / "alias.txt"
-        os.symlink(ws.root / "file.txt", link)
+        make_symlink(ws.root / "file.txt", link)
         assert ws.resolve_existing_file("alias.txt") == link
 
 
@@ -141,7 +139,7 @@ class TestResolveWritableFile:
 
     def test_new_file_under_outside_symlink(self, ws: Workspace) -> None:
         link = ws.root / "linkdir"
-        os.symlink(ws.root.parent / "outside", link)
+        make_symlink(ws.root.parent / "outside", link)
         with pytest.raises(WorkspaceError, match="resolves outside"):
             ws.resolve_writable_file("linkdir/new.txt")
 
@@ -183,7 +181,7 @@ class TestSymlinkedRoot:
         actual.mkdir()
         (actual / "file.txt").write_text("x")
         link_root = tmp_path / "link-root"
-        os.symlink(actual, link_root)
+        make_symlink(actual, link_root)
         ws = Workspace(link_root)
         assert ws.root == link_root
         assert ws.real_root == Path(os.path.realpath(actual))

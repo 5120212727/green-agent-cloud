@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,19 @@ import pytest
 
 from agent.tools import Environment, Tool, load_tools
 from agent.workspace import Workspace
+
+
+def make_symlink(target: Path, link: Path) -> None:
+    """Create a symlink, skipping the test when the platform disallows it.
+
+    Creating symlinks on Windows requires developer mode or elevated
+    privileges; when unavailable (``WinError 1314``) the symlink-specific
+    test cannot run meaningfully, so it is skipped rather than failed.
+    """
+    try:
+        os.symlink(target, link)
+    except OSError as error:
+        pytest.skip(f"symlinks unavailable: {error}")
 
 
 class AllowAll:

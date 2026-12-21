@@ -23,7 +23,7 @@ syntax = "proto3";
 
 package agentruntime.v1;
 
-option go_package = "github.com/5120212727/green-agent-cloud/proto/agentruntime/v1;agentruntimev1";
+option go_package = "github.com/5120212727/green-agent-cloud/server/gen/agentruntime/v1;agentruntimev1";
 
 // AgentRuntime is the remote control surface of the Python Agent Runtime.
 service AgentRuntime {

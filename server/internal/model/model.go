@@ -1,0 +1,68 @@
+// Package model defines the persisted domain objects for the control plane.
+//
+// These mirror the runtime's domain model (see runtime/agent_core/domain.py)
+// so a run can be stored, queried, and replayed by the Go API.
+package model
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// RunStatus is the lifecycle state of a run. Values match the runtime's
+// RunStatus enum.
+type RunStatus string
+
+const (
+	StatusPending         RunStatus = "pending"
+	StatusPlanning        RunStatus = "planning"
+	StatusRunning         RunStatus = "running"
+	StatusReviewing       RunStatus = "reviewing"
+	StatusCompleted       RunStatus = "completed"
+	StatusFailed          RunStatus = "failed"
+	StatusCancelled       RunStatus = "cancelled"
+	StatusTimeout         RunStatus = "timeout"
+	StatusWaitingApproval RunStatus = "waiting_approval"
+)
+
+// Task is a user-created piece of work. A task may produce several runs
+// (one per attempt).
+type Task struct {
+	ID        uuid.UUID `gorm:"type:uuid;primaryKey" json:"id"`
+	Workspace string    `gorm:"not null" json:"workspace"`
+	Prompt    string    `gorm:"type:text;not null" json:"prompt"`
+	Model     string    `json:"model"`
+	MaxSteps  int       `json:"max_steps"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Run is one execution of a task.
+type Run struct {
+	ID        uuid.UUID `gorm:"type:uuid;primaryKey" json:"id"`
+	TaskID    uuid.UUID `gorm:"type:uuid;index" json:"task_id"`
+	Status    RunStatus `gorm:"index" json:"status"`
+	Workspace string    `json:"workspace"`
+	Prompt    string    `gorm:"type:text" json:"prompt"`
+	Model     string    `json:"model"`
+	MaxSteps  int       `json:"max_steps"`
+
+	CreatedAt  time.Time  `json:"created_at"`
+	StartedAt  *time.Time `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at"`
+
+	// Error holds the failure reason when Status is failed.
+	Error string `gorm:"type:text" json:"error,omitempty"`
+}
+
+// RunEvent is one append-only record from a run's event ledger. Payload is
+// stored as JSONB so it can be queried and replayed without decoding.
+type RunEvent struct {
+	ID        uuid.UUID `gorm:"type:uuid;primaryKey" json:"id"`
+	RunID     uuid.UUID `gorm:"type:uuid;index;not null" json:"run_id"`
+	Sequence  int64     `gorm:"not null" json:"sequence"`
+	EventType string    `gorm:"index" json:"event_type"`
+	StepID    *string   `json:"step_id,omitempty"`
+	Payload   []byte    `gorm:"type:jsonb" json:"payload"`
+	CreatedAt time.Time `json:"created_at"`
+}

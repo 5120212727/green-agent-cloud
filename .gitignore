@@ -4,3 +4,5 @@ example/
 config.py
 __pycache__
 *.pyc
+.workbuddy/
+.venv/

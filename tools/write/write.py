@@ -58,7 +58,11 @@ class WriteTool:
             if stat.S_ISDIR(mode):
                 raise ValueError(f"Path is a directory: {relative}")
             existed = True
-            if file_path.read_bytes() == content.encode("utf-8"):
+            try:
+                current = file_path.read_bytes().decode("utf-8")
+            except UnicodeDecodeError:
+                current = ""
+            if current.replace("\r\n", "\n") == content.replace("\r\n", "\n"):
                 return f"Unchanged {relative} (identical content)."
 
         atomic_write_file(file_path, content)

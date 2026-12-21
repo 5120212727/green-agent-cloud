@@ -1,0 +1,2 @@
+{"name":"empty-task-response","task":"Return the exact word READY.","expected":"READY"}
+{"name":"short-answer-response","task":"Return the exact word OK.","expected":"OK"}

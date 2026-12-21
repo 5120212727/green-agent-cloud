@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from agent.agent import (
     DEFAULT_MAX_STEPS,
+    INSTRUCTIONS,
     AgentError,
     Approver,
     Event,
@@ -21,6 +22,10 @@ from agent.agent import (
     OnEvent,
     run_agent,
 )
+from agent.context import DEFAULT_MAX_CHARS, compact_messages
+from agent.memory import MemoryStore
+from agent.rules import compose_instructions, load_rules
+from agent.store import SessionStore
 from agent.tools import Tool
 
 
@@ -56,12 +61,30 @@ class Session:
         registry: dict[str, Tool],
         permissions: Approver,
         max_steps: int = DEFAULT_MAX_STEPS,
+        store: SessionStore | None = None,
+        session_id: str | None = None,
+        workspace: str = "",
+        max_context_chars: int = DEFAULT_MAX_CHARS,
+        keep_recent_messages: int = 8,
+        project_rules: str | None = None,
+        user_memory: MemoryStore | None = None,
     ) -> None:
         self.provider = provider
         self.registry = registry
         self.permissions = permissions
         self.max_steps = max_steps
+        self.store = store
+        self.session_id = session_id
+        self.max_context_chars = max_context_chars
+        self.keep_recent_messages = keep_recent_messages
+        self.project_rules = project_rules
+        self.user_memory = user_memory
+        if self.project_rules is None and workspace:
+            self.project_rules = load_rules(workspace)
         self.history: list[Message] | None = None
+        if self.store is not None and self.session_id is not None:
+            self.store.create(self.session_id, workspace)
+            self.history = self.store.load_messages(self.session_id)
 
     def reset(self) -> None:
         """Forget the conversation; the next task starts fresh."""
@@ -96,7 +119,14 @@ class Session:
 
         def outcome(text: str | None, error: str | None) -> Outcome:
             elapsed = time.monotonic() - started
-            return Outcome(text, error, steps, tool_calls, elapsed)
+            result = Outcome(text, error, steps, tool_calls, elapsed)
+            if (
+                self.store is not None
+                and self.session_id is not None
+                and self.history is not None
+            ):
+                self.store.save_state(self.session_id, self.history, result)
+            return result
 
         try:
             result = run_agent(
@@ -106,7 +136,28 @@ class Session:
                 permissions=self.permissions,
                 max_steps=self.max_steps,
                 on_event=observe,
-                prior_messages=self.history,
+                instructions=compose_instructions(
+                    INSTRUCTIONS,
+                    "\n\n".join(
+                        part
+                        for part in (
+                            self.project_rules or "",
+                            self.user_memory.prompt_text()
+                            if self.user_memory is not None
+                            else "",
+                        )
+                        if part
+                    ),
+                ),
+                prior_messages=(
+                    compact_messages(
+                        self.history,
+                        max_chars=self.max_context_chars,
+                        keep_recent=self.keep_recent_messages,
+                    )
+                    if self.history is not None
+                    else None
+                ),
                 stop=stop,
             )
         except AgentError as failure:

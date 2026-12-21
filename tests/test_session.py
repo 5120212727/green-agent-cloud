@@ -144,6 +144,39 @@ class TestRun:
         with pytest.raises(KeyboardInterrupt):
             session.run("x")
 
+    def test_context_budget_is_applied_before_model_request(self) -> None:
+        class RecordingProvider:
+            model = "fake"
+
+            def __init__(self) -> None:
+                self.calls: list[list[dict[str, Any]]] = []
+
+            def respond(self, messages: list, _tools: list) -> Any:
+                self.calls.append([dict(message) for message in messages])
+                return reply("done")
+
+        provider = RecordingProvider()
+        session = Session(
+            provider=provider,
+            registry={},
+            permissions=AllowAll(),
+            max_context_chars=50,
+            keep_recent_messages=2,
+        )
+        session.history = [
+            {"role": "system", "content": "rules"},
+            {"role": "user", "content": "old " + "x" * 100},
+            {"role": "assistant", "content": "old response"},
+        ]
+        session.run("current task")
+        sent = provider.calls[0]
+        assert sent[0]["content"] == "rules"
+        assert any(
+            "Earlier conversation compacted" in str(message.get("content"))
+            for message in sent
+        )
+        assert sent[-1] == {"role": "user", "content": "current task"}
+
     def test_stop_is_forwarded(self) -> None:
         session = make_session([reply("never")])
         outcome = session.run("x", stop=lambda: True)

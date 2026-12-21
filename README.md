@@ -20,8 +20,8 @@ Ollama (cloud or local), or a self-hosted server.
   follows the agent's edits.
 - Model fallback: if the primary model is busy, it retries and switches to the
   next one you configured.
-- Single dependency (`openai`), no accounts or telemetry beyond your model
-  provider.
+- Standard-library runtime transport, no vendor SDK, accounts, or telemetry
+  beyond your model provider.
 
 ## Install
 
@@ -29,7 +29,7 @@ Python 3.11 or newer.
 
 ```bash
 git clone https://github.com/w512/green-agent.git && cd green-agent
-uv sync                 # or: pip install openai
+uv sync                 # runtime has no vendor SDK dependency
 uv sync --extra tui     # optional: full-screen mode (adds Textual)
 python start.py         # first run creates config.py and asks you to fill it in
 ```
@@ -243,6 +243,42 @@ uv run ruff check . && uv run ruff format --check .
 uv run mypy
 uv run pytest -q
 ```
+
+### Long-term user memory
+
+The interactive console supports explicit cross-session memories. For example:
+
+```text
+/remember name 乐悠
+/memories
+/forget name
+/forget-all
+```
+
+Memories are stored locally in `~/.green-agent/memory.json`, loaded into new
+sessions as advisory user preferences, and kept separate from project session
+history. The agent never writes a memory merely because a model mentioned a
+fact; use the explicit commands to save or remove one.
+
+### Offline evaluations
+
+The repository includes a small JSONL task set at `evals/tasks.jsonl`. Evaluation
+cases use literal expected substrings and report success rate, elapsed time, and
+tool-call counts. The built-in demo is deterministic and runs without an API
+key or network access:
+
+```bash
+python -m agent.eval evals/tasks.jsonl --demo --json
+```
+
+For custom experiments, inject a factory with `--factory module:function`.
+See [docs/architecture.md](docs/architecture.md),
+[docs/threat-model.md](docs/threat-model.md), and
+[docs/evaluation.md](docs/evaluation.md) for the runtime design, security
+boundaries, and reproducible evaluation workflow.
+
+A failed case makes the runner return exit code `1`; no result is reported as
+successful unless the session outcome is successful and matches its expectation.
 
 ## License
 

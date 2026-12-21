@@ -1,18 +1,21 @@
-"""LLM client: retry, fallback switching, and config validation (no network)."""
+"""LLM client: retry, fallback, transport, and config validation."""
 
 from __future__ import annotations
 
+import json
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from typing import Any
 
-import httpx2 as httpx  # openai>=3 ships its own httpx fork
 import pytest
-from openai import APIConnectionError, APIStatusError
 
 from agent.llm import (
     ConfigError,
+    HttpClient,
     Provider,
+    ProviderError,
     create_provider,
     create_with_retry,
     is_retryable,
@@ -20,10 +23,8 @@ from agent.llm import (
 )
 
 
-def status_error(status: int, message: str = "busy") -> APIStatusError:
-    request = httpx.Request("POST", "https://example.test/v1/chat/completions")
-    response = httpx.Response(status, request=request)
-    return APIStatusError(message, response=response, body=None)
+def status_error(status: int, message: str = "busy") -> ProviderError:
+    return ProviderError(message, status_code=status)
 
 
 class FakeClient:
@@ -69,8 +70,7 @@ class TestHelpers:
         assert not is_retryable(RuntimeError("bad request"))
 
     def test_connection_error_not_retryable(self) -> None:
-        request = httpx.Request("POST", "https://example.test")
-        assert not is_retryable(APIConnectionError(request=request))
+        assert not is_retryable(ProviderError("connection failed"))
 
     def test_unique(self) -> None:
         assert unique(["a", "", None, "b", "a", 3]) == ["a", "b"]
@@ -100,7 +100,7 @@ class TestCreateWithRetry:
         errors = [status_error(429) for _ in range(3)]
         client = FakeClient(errors)
         rec = Recorder()
-        with pytest.raises(APIStatusError):
+        with pytest.raises(ProviderError):
             create_with_retry(client, {}, ["m1"], rec.log, rec.sleep)
         assert len(client.calls) == 3
 
@@ -141,12 +141,11 @@ class TestCreateWithRetry:
     def test_non_retryable_raises_immediately(self) -> None:
         client = FakeClient([status_error(401, "bad key"), "ok"])
         rec = Recorder()
-        with pytest.raises(APIStatusError, match="bad key"):
+        with pytest.raises(ProviderError, match="bad key"):
             create_with_retry(client, {}, ["m1", "m2"], rec.log, rec.sleep)
         assert len(client.calls) == 1
 
     def test_all_models_fail_raises_last_error(self) -> None:
-        # m1: 503 -> switch; m2 (no fallback left): 3 attempts, then raise
         m2_errors = [
             status_error(503),
             status_error(503),
@@ -154,7 +153,7 @@ class TestCreateWithRetry:
         ]
         client = FakeClient([status_error(503), *m2_errors])
         rec = Recorder()
-        with pytest.raises(APIStatusError, match="last"):
+        with pytest.raises(ProviderError, match="last"):
             create_with_retry(client, {}, ["m1", "m2"], rec.log, rec.sleep)
         assert [c["model"] for c in client.calls] == ["m1", "m2", "m2", "m2"]
         assert rec.sleeps == [2.0, 4.0]
@@ -199,6 +198,46 @@ class TestProvider:
         assert [c["model"] for c in client.calls] == ["m1", "m2", "m2"]
 
 
+class TestHttpClient:
+    def test_posts_openai_compatible_json(self) -> None:
+        received: dict[str, Any] = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                received["path"] = self.path
+                received["auth"] = self.headers["Authorization"]
+                size = int(self.headers["Content-Length"])
+                received["body"] = json.loads(self.rfile.read(size))
+                payload = json.dumps({"choices": []}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args: Any) -> None:
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = HttpClient(
+                "secret", f"http://127.0.0.1:{server.server_port}/v1"
+            )
+            result = client.chat_completions_create(model="m1", messages=[])
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+        assert result == {"choices": []}
+        assert received == {
+            "path": "/v1/chat/completions",
+            "auth": "Bearer secret",
+            "body": {"model": "m1", "messages": []},
+        }
+
+
 class TestCreateProvider:
     def settings(self, **overrides: Any) -> SimpleNamespace:
         base = {
@@ -213,7 +252,7 @@ class TestCreateProvider:
         client = FakeClient([])
         provider = create_provider(self.settings(), client=client)
         assert provider.model == "m1"
-        assert provider.fallbacks == ["m2", "m1"]  # blanks dropped
+        assert provider.fallbacks == ["m2", "m1"]
         assert provider._client is client
 
     @pytest.mark.parametrize("name", ["API_KEY", "BASE_URL", "MODEL"])
@@ -235,8 +274,6 @@ class TestCreateProvider:
         provider = create_provider(client=FakeClient([]))
         assert provider.model == "cfg"
 
-    def test_builds_real_client_with_retries_disabled(self) -> None:
+    def test_builds_standard_library_client(self) -> None:
         provider = create_provider(self.settings())
-        client = provider._client
-        assert client.max_retries == 0
-        assert str(client.base_url).startswith("https://example.test/v1")
+        assert provider._client.__class__.__name__ == "_CompatibleClient"

@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from agent.command import run_command, run_file
+from agent.command import run_command, run_file, shell_executable
 from agent.textfile import read_text_file
 
 if TYPE_CHECKING:
@@ -154,11 +154,18 @@ class CheckTool:
             return IN_PROCESS[suffix](path, read_text_file(path))
         if suffix in EXTERNAL:
             program, flags = EXTERNAL[suffix]
-            if shutil.which(program) is None:
+            executable = (
+                shell_executable()
+                if program in {"bash", "sh"}
+                else shutil.which(program)
+            )
+            if executable is None:
                 raise ValueError(
                     f"{program} is not installed; cannot check {relative}."
                 )
-            return run_file([program, *flags, str(path)], self.workspace.root)
+            return run_file(
+                [executable, *flags, str(path)], self.workspace.root
+            )
         supported = ", ".join(sorted([*IN_PROCESS, *EXTERNAL]))
         kind = suffix or "files without extension"
         raise ValueError(

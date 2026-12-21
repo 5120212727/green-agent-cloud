@@ -29,7 +29,10 @@ def decode_text(data: bytes, label: str = "content") -> str:
 
 
 def read_text_file(file_path: Path) -> str:
-    return decode_text(file_path.read_bytes(), str(file_path))
+    """Read UTF-8 text and normalize line endings for tool output."""
+    return decode_text(file_path.read_bytes(), str(file_path)).replace(
+        "\r\n", "\n"
+    )
 
 
 def atomic_write_file(file_path: Path, content: str) -> None:

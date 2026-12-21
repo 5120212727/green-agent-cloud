@@ -38,6 +38,39 @@ QUIET_ENV = {
 
 
 def shell_executable() -> str | None:
+    """Return a shell executable that Windows can launch directly.
+
+    MSYS shells may report POSIX paths such as ``/usr/bin/bash``.  Those
+    paths are valid inside MSYS, but Python's native Windows process API
+    cannot launch them reliably.  Prefer a native Git-for-Windows binary
+    when available, then fall back to the normal PATH lookup.
+    """
+    if os.name == "nt":
+        candidates = [
+            os.path.join(
+                os.environ.get("PROGRAMFILES", ""), "Git", "bin", "bash.exe"
+            ),
+            os.path.join(
+                os.environ.get("PROGRAMW6432", ""), "Git", "bin", "bash.exe"
+            ),
+            os.path.join(
+                os.environ.get("LOCALAPPDATA", ""),
+                "Programs",
+                "Git",
+                "bin",
+                "bash.exe",
+            ),
+            shutil.which("bash.exe"),
+            shutil.which("sh.exe"),
+        ]
+        for candidate in candidates:
+            if (
+                candidate
+                and Path(candidate).is_absolute()
+                and Path(candidate).is_file()
+            ):
+                return candidate
+        return None
     return shutil.which("bash") or shutil.which("sh")
 
 
@@ -56,7 +89,18 @@ def format_result(exit_code: int | str, stdout: str, stderr: str) -> str:
 
 def _kill_tree(process: subprocess.Popen[bytes]) -> None:
     try:
-        if hasattr(os, "killpg"):
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+        elif hasattr(os, "killpg"):
             os.killpg(process.pid, signal.SIGKILL)
         else:  # pragma: no cover - non-POSIX
             process.kill()
@@ -72,18 +116,22 @@ def _run(
     shell: bool,
 ) -> str:
     env = {**os.environ, **QUIET_ENV}
+    popen_kwargs: dict[str, object] = {
+        "cwd": cwd,
+        "env": env,
+        "shell": shell,
+        "executable": shell_executable() if shell else None,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
     try:
-        process = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=env,
-            shell=shell,
-            executable=shell_executable() if shell else None,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
+        process = subprocess.Popen(argv, **popen_kwargs)
     except OSError as error:
         return format_result("error", "", str(error))
 
@@ -107,6 +155,18 @@ def run_command(
     command: str, cwd: Path, timeout: float = DEFAULT_TIMEOUT
 ) -> str:
     """Run `command` through the shell with `cwd` as working directory."""
+    if os.name == "nt":
+        executable = shell_executable()
+        if (
+            executable is not None
+            and Path(executable).name.lower() != "cmd.exe"
+        ):
+            return _run(
+                [executable, "-c", command],
+                cwd=cwd,
+                timeout=timeout,
+                shell=False,
+            )
     return _run(command, cwd=cwd, timeout=timeout, shell=True)
 
 

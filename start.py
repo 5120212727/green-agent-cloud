@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import shutil
 import sys
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
 from agent.agent import DEFAULT_MAX_STEPS
 from agent.llm import ConfigError, create_provider
+from agent.memory import MemoryStore
 from agent.permissions import Permissions
 from agent.session import Session
 from agent.tools import Environment, load_tools
@@ -32,6 +34,27 @@ APPROVAL_HINT = (
     "Writes and shell commands may ask for approval: "
     "y = once, a = always this session, Enter = deny."
 )
+BEIJING_TZ = timezone(timedelta(hours=8), name="China Standard Time")
+
+
+def greeting_for_time(current: time, name: str = "乐悠") -> str:
+    """Build a greeting from Beijing local time and a saved user name."""
+    if time(5) <= current < time(11):
+        period = "早上"
+    elif time(11) <= current < time(13):
+        period = "中午"
+    elif time(13) <= current < time(18):
+        period = "下午"
+    else:
+        period = "晚上"
+    return f"{name}，{period}好"
+
+
+def current_beijing_greeting(name: str | None) -> str | None:
+    """Build the startup greeting when a user name has been saved."""
+    if not name:
+        return None
+    return greeting_for_time(datetime.now(BEIJING_TZ).time(), name)
 
 
 def ensure_config() -> bool:
@@ -98,6 +121,10 @@ def resolve_root(arg: str | None) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    memory = MemoryStore()
+    greeting = current_beijing_greeting(memory.all().get("name"))
+    if greeting:
+        print(greeting)
     created = ensure_config()
     palette = Palette()
     if created:
@@ -137,8 +164,9 @@ def main(argv: list[str] | None = None) -> int:
         registry=registry,
         permissions=permissions,
         max_steps=args.max_steps,
+        user_memory=memory,
     )
-    chat = Chat(session, palette=palette)
+    chat = Chat(session, palette=palette, memory=memory)
 
     if args.task is not None:
         return 0 if chat.run_task(args.task) else 1

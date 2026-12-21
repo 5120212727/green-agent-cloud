@@ -1,20 +1,25 @@
 """OpenAI-compatible Chat Completions client with retry and model fallback.
 
-Retry policy (per model): up to RETRY_ATTEMPTS on 429/503 or when the
-error text carries a known "busy" marker, with linear backoff. On 503, or
-when attempts run out, switch to the next model in the fallback list.
-The provider remembers the model that answered and uses it next time.
+The transport intentionally uses only the Python standard library. The
+provider speaks the OpenAI-compatible HTTP protocol without depending on a
+vendor SDK, so the Agent Runtime stays portable across hosted and local
+providers.
 
-The SDK's own retries are disabled so this policy is the only one.
+Retry policy (per model): up to RETRY_ATTEMPTS on 429/503 or when the error
+text carries a known "busy" marker, with linear backoff. On 503, or when
+attempts run out, switch to the next model in the fallback list. The provider
+remembers the model that answered and uses it next time.
 """
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any
-
-from openai import OpenAI
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 RETRY_ATTEMPTS = 3
 RETRY_DELAY_SECONDS = 2.0
@@ -27,6 +32,76 @@ Sleep = Callable[[float], None]
 
 class ConfigError(Exception):
     """A required setting is missing."""
+
+
+class ProviderError(Exception):
+    """An HTTP or protocol error returned by the model provider."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@dataclass(frozen=True)
+class HttpClient:
+    """Small JSON client for OpenAI-compatible Chat Completions endpoints."""
+
+    api_key: str
+    base_url: str
+    timeout_seconds: float = 120.0
+
+    def chat_completions_create(self, **body: Any) -> dict[str, Any]:
+        endpoint = self.base_url.rstrip("/") + "/chat/completions"
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        request = Request(
+            endpoint,
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=self.timeout_seconds) as response:
+                raw = response.read()
+        except HTTPError as error:
+            detail = error.read().decode("utf-8", errors="replace")
+            raise ProviderError(
+                f"Provider returned HTTP {error.code}: {detail[:1000]}",
+                status_code=error.code,
+            ) from error
+        except (URLError, TimeoutError, OSError) as error:
+            raise ProviderError(
+                f"Provider connection failed: {error}"
+            ) from error
+
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ProviderError("Provider returned invalid JSON.") from error
+        if not isinstance(parsed, dict):
+            raise ProviderError("Provider returned a non-object JSON response.")
+        return parsed
+
+
+class _Completions:
+    def __init__(self, client: HttpClient) -> None:
+        self._client = client
+
+    def create(self, **request: Any) -> dict[str, Any]:
+        return self._client.chat_completions_create(**request)
+
+
+class _Chat:
+    def __init__(self, client: HttpClient) -> None:
+        self.completions = _Completions(client)
+
+
+class _CompatibleClient:
+    def __init__(self, api_key: str, base_url: str) -> None:
+        self.chat = _Chat(HttpClient(api_key, base_url))
 
 
 def status_of(error: BaseException) -> int | None:
@@ -143,7 +218,9 @@ def create_provider(
     Settings attributes: API_KEY, BASE_URL, MODEL, FALLBACK_MODELS.
     """
     if settings is None:
-        import config as settings  # noqa: PLC0415
+        import config  # noqa: PLC0415
+
+        settings = config
 
     api_key = require_setting(getattr(settings, "API_KEY", None), "API_KEY")
     base_url = require_setting(getattr(settings, "BASE_URL", None), "BASE_URL")
@@ -151,7 +228,7 @@ def create_provider(
     fallbacks = unique(getattr(settings, "FALLBACK_MODELS", None) or [])
 
     if client is None:
-        client = OpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+        client = _CompatibleClient(api_key=api_key, base_url=base_url)
 
     return Provider(
         model=model, fallbacks=fallbacks, client=client, log=log, sleep=sleep

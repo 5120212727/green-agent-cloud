@@ -82,6 +82,10 @@ class Workspace:
                     os.path.realpath(lexical_target, strict=True)
                 )
             except (FileNotFoundError, NotADirectoryError):
+                if lexical_target.is_symlink():
+                    raise WorkspaceError(
+                        f"Path cannot be resolved: {relative_path}"
+                    ) from None
                 raise WorkspaceError(f"Not found: {relative_path}") from None
             if not is_inside(self.real_root, real_target):
                 raise WorkspaceError(

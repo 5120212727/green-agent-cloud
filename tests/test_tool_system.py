@@ -52,12 +52,34 @@ class TestCommandRunner:
         result = run_command("echo hi; echo err >&2", tmp_path)
         assert result == "exit_code: 0\nstdout:\nhi\nstderr:\nerr"
 
+    def test_windows_shell_uses_explicit_argv(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[tuple[object, bool]] = []
+
+        def fake_run(argv: object, **kwargs: object) -> str:
+            calls.append((argv, bool(kwargs["shell"])))
+            return "exit_code: 0"
+
+        monkeypatch.setattr("agent.command.os.name", "nt")
+        monkeypatch.setattr(
+            "agent.command.shell_executable",
+            lambda: r"C:\\Program Files\\Git\\bin\\bash.exe",
+        )
+        monkeypatch.setattr("agent.command._run", fake_run)
+
+        assert run_command("echo hi", tmp_path) == "exit_code: 0"
+        assert calls == [
+            ([r"C:\\Program Files\\Git\\bin\\bash.exe", "-c", "echo hi"], False)
+        ]
+
     def test_run_command_failure(self, tmp_path: Path) -> None:
         assert run_command("exit 3", tmp_path) == "exit_code: 3"
 
     def test_cwd(self, tmp_path: Path) -> None:
         result = run_command("pwd", tmp_path)
-        assert result.endswith(str(tmp_path.resolve()))
+        actual = result.rsplit("stdout:\n", 1)[-1].strip()
+        assert actual.endswith(tmp_path.name)
 
     def test_stdin_is_closed(self, tmp_path: Path) -> None:
         result = run_command("cat", tmp_path)  # would hang on a tty

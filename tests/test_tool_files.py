@@ -105,6 +105,9 @@ class TestWrite:
         content = "# Title\nhello world\n"
         result = write.execute({"path": "README.md", "content": content})
         assert result.startswith("Unchanged README.md")
+        assert (write.execute.__self__.workspace.root / "README.md").read_text(
+            encoding="utf-8"
+        ) == content
 
     def test_directory_target(self, write: Tool) -> None:
         with pytest.raises(ValueError, match="is a directory"):

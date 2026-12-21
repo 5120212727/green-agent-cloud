@@ -16,6 +16,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from agent.memory import MemoryStore
+from agent.memory_extract import (
+    assistant_name_status,
+    extract_memory,
+    extract_memory_with_model,
+)
 from agent.permissions import Decision, parse_answer
 from agent.render import compact_args, preview
 from agent.session import Session
@@ -28,6 +34,11 @@ COMMAND_RE = re.compile(r"/[A-Za-z]+")
 
 HELP = """Commands:
   /new            start a new conversation (forget the history)
+  /remember K V   save an explicit long-term memory
+                    name=user name; assistant_name=assistant name
+  /memories       show saved long-term memories
+  /forget K       delete one long-term memory
+  /forget-all     delete all long-term memories
   /model [name]   show or switch the model
   /tools          list available tools
   /help           show this help
@@ -178,16 +189,41 @@ class Chat:
         *,
         palette: Palette | None = None,
         out: Callable[[str], None] = print,
+        memory: MemoryStore | None = None,
     ) -> None:
         self.session = session
         self.palette = palette or Palette()
         self.out = out
+        self.memory = memory
 
     def _on_event(self, event: dict[str, Any]) -> None:
         self.out(render_event(event, self.palette))
 
     def run_task(self, task: str) -> bool:
-        """Run one task; True on a normal completion."""
+        """Run explicit memory requests deterministically before the model."""
+        if self.memory is not None:
+            candidate = extract_memory(task)
+            if candidate is None:
+                candidate = extract_memory_with_model(
+                    task, self.session.provider
+                )
+            if candidate is not None:
+                self.memory.remember(
+                    candidate.key,
+                    candidate.value,
+                    category=candidate.category,
+                    confidence=candidate.confidence,
+                )
+                self.out(self.palette.dim(candidate.message))
+                return True
+
+            if assistant_name_status(task):
+                assistant_name = self.memory.all().get("assistant_name")
+                if assistant_name:
+                    self.out(
+                        self.palette.dim(f"记住了：以后我叫{assistant_name}。")
+                    )
+                    return True
         try:
             outcome = self.session.run(task, on_event=self._on_event)
         except KeyboardInterrupt:
@@ -216,6 +252,35 @@ class Chat:
         elif command == "/new":
             self.session.reset()
             self.out(self.palette.dim("New conversation."))
+        elif command == "/remember":
+            if self.memory is None or " " not in argument:
+                self.out(self.palette.error("Usage: /remember key value"))
+            else:
+                key, value = argument.split(" ", 1)
+                try:
+                    self.memory.remember(key, value)
+                    self.out(self.palette.dim(f"Remembered: {key}"))
+                except ValueError as failure:
+                    self.out(self.palette.error(str(failure)))
+        elif command == "/memories":
+            memories = self.memory.all() if self.memory is not None else {}
+            self.out(
+                "\n".join(
+                    f"- {key}: {value}" for key, value in memories.items()
+                )
+                or "No long-term memories saved."
+            )
+        elif command == "/forget":
+            if self.memory is None or not argument:
+                self.out(self.palette.error("Usage: /forget key"))
+            elif self.memory.forget(argument):
+                self.out(self.palette.dim(f"Forgotten: {argument}"))
+            else:
+                self.out(self.palette.dim(f"No memory found: {argument}"))
+        elif command == "/forget-all":
+            if self.memory is not None:
+                self.memory.clear()
+            self.out(self.palette.dim("All long-term memories forgotten."))
         elif command == "/model":
             if argument:
                 self.session.provider.model = argument

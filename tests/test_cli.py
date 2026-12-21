@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 import start
+from agent.memory import MemoryStore
 from agent.permissions import Decision
 from agent.render import compact_args, preview
 from agent.session import Session
@@ -82,10 +83,14 @@ def make_session(
     )
 
 
-def make_chat(responses: list[Any], registry: dict[str, Tool] | None = None):
+def make_chat(
+    responses: list[Any],
+    registry: dict[str, Tool] | None = None,
+    memory: MemoryStore | None = None,
+):
     lines: list[str] = []
     session = make_session(FakeProvider(responses), registry)
-    chat = Chat(session, palette=PLAIN, out=lines.append)
+    chat = Chat(session, palette=PLAIN, out=lines.append, memory=memory)
     return chat, lines
 
 
@@ -300,6 +305,44 @@ class TestConsoleAsk:
 
 
 class TestChat:
+    def test_explicit_name_memory_request_does_not_call_model(
+        self, tmp_path: Any
+    ) -> None:
+        memory = MemoryStore(tmp_path / "memory.json")
+        chat, lines = make_chat([], memory=memory)
+        assert chat.run_task("请记住以后我叫乐悠") is True
+        assert memory.all() == {"name": "乐悠"}
+        assert "已记住" in lines[0]
+
+    def test_explicit_assistant_name_memory_request_does_not_call_model(
+        self, tmp_path: Any
+    ) -> None:
+        memory = MemoryStore(tmp_path / "memory.json")
+        chat, lines = make_chat([], memory=memory)
+        assert chat.run_task("以后你就叫袁海军") is True
+        assert memory.all() == {"assistant_name": "袁海军"}
+        assert "袁海军" in lines[0]
+        assert chat.run_task("那你记住了吗") is True
+        assert "记住了" in lines[1]
+        assert "袁海军" in lines[1]
+
+    @pytest.mark.parametrize(
+        ("task", "key", "value"),
+        [
+            ("以后叫我大帅哥", "name", "大帅哥"),
+            ("以后请称呼我为老师", "name", "老师"),
+            ("以后回复简短一点", "response_style", "简短"),
+        ],
+    )
+    def test_implicit_long_term_memory_requests(
+        self, tmp_path: Any, task: str, key: str, value: str
+    ) -> None:
+        memory = MemoryStore(tmp_path / "memory.json")
+        chat, lines = make_chat([], memory=memory)
+        assert chat.run_task(task) is True
+        assert memory.all()[key] == value
+        assert value in lines[0]
+
     def test_run_task_success_and_summary(self) -> None:
         chat, lines = make_chat([reply("done")])
         assert chat.run_task("hi") is True
@@ -402,6 +445,31 @@ class TestChat:
 
 
 class TestStart:
+    @pytest.mark.parametrize(
+        ("hour", "expected"),
+        [
+            (4, "乐悠，晚上好"),
+            (5, "乐悠，早上好"),
+            (10, "乐悠，早上好"),
+            (11, "乐悠，中午好"),
+            (12, "乐悠，中午好"),
+            (13, "乐悠，下午好"),
+            (17, "乐悠，下午好"),
+            (18, "乐悠，晚上好"),
+        ],
+    )
+    def test_greeting_for_beijing_time(self, hour: int, expected: str) -> None:
+        from datetime import time
+
+        assert start.greeting_for_time(time(hour)) == expected
+        assert start.greeting_for_time(time(hour), "小明").startswith("小明，")
+
+    def test_startup_greeting_requires_saved_name(self) -> None:
+        from datetime import time
+
+        assert start.current_beijing_greeting(None) is None
+        assert start.greeting_for_time(time(9), "乐悠") == "乐悠，早上好"
+
     def test_parse_defaults(self) -> None:
         args = start.parse_args([])
         assert args.root is None and args.yes is False

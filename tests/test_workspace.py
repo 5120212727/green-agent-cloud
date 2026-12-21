@@ -70,6 +70,17 @@ class TestResolveExistingFile:
         with pytest.raises(WorkspaceError, match="Not found: missing.txt"):
             ws.resolve_existing_file("missing.txt")
 
+    def test_broken_symlink_is_not_reported_as_missing(
+        self, ws: Workspace
+    ) -> None:
+        link = ws.root / "broken.txt"
+        try:
+            os.symlink(ws.root / "missing.txt", link)
+        except OSError as error:
+            pytest.skip(f"symlinks unavailable: {error}")
+        with pytest.raises(WorkspaceError, match="cannot be resolved"):
+            ws.resolve_existing_file("broken.txt")
+
     def test_missing_file_hides_absolute_path(self, ws: Workspace) -> None:
         with pytest.raises(WorkspaceError) as info:
             ws.resolve_existing_file("sub/missing.txt")

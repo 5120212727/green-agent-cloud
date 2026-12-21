@@ -1,0 +1,116 @@
+"""gRPC AgentRuntime servicer: the remote control surface of the Runtime.
+
+Implements the two RPCs from ``proto/agent_runtime.proto``:
+
+- ``ExecuteRun`` streams a run's events back to the caller until the run
+  reaches a terminal state, then closes with OK.
+- ``CancelRun`` sets a per-run cancellation flag (observed as a
+  ``run.cancelled`` event on the ExecuteRun stream) and returns immediately.
+
+The servicer keeps a registry of in-flight runs so ``CancelRun`` can reach a
+run it did not start. Each ``ExecuteRun`` runs in its own thread; the run loop
+polls the cancellation flag via the ``stop`` callback, so a cancel takes effect
+at the next step boundary without killing the worker thread.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Iterator
+
+import grpc
+
+from agent.llm import Provider
+from runtime.server.gen.agentruntime.v1 import agent_runtime_pb2 as pb
+from runtime.server.gen.agentruntime.v1 import agent_runtime_pb2_grpc as pbgrpc
+from runtime.server.runner import execute
+
+log = logging.getLogger("runtime.server.service")
+
+
+class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
+    """Serves AgentRuntime over gRPC, delegating each run to the agent loop."""
+
+    def __init__(self, *, auto_approve: bool = False) -> None:
+        self._auto_approve = auto_approve
+        self._provider: Provider | None = None
+        self._provider_lock = threading.Lock()
+        # run_id -> threading.Event; set by CancelRun, polled by the loop.
+        self._cancels: dict[str, threading.Event] = {}
+        self._cancels_lock = threading.Lock()
+
+    # -- provider ----------------------------------------------------------
+
+    def _get_provider(self) -> Provider:
+        """Lazily build and cache the shared provider (one per process)."""
+        with self._provider_lock:
+            if self._provider is None:
+                from runtime.server.runner import build_provider
+
+                self._provider = build_provider()
+            return self._provider
+
+    # -- registry ----------------------------------------------------------
+
+    def _register(self, run_id: str) -> threading.Event:
+        event = threading.Event()
+        with self._cancels_lock:
+            self._cancels[run_id] = event
+        return event
+
+    def _unregister(self, run_id: str) -> None:
+        with self._cancels_lock:
+            self._cancels.pop(run_id, None)
+
+    # -- RPC handlers ------------------------------------------------------
+
+    def ExecuteRun(
+        self, request: pb.RunRequest, context: grpc.ServicerContext
+    ) -> Iterator[pb.RunEvent]:
+        """Start a run and stream its events until a terminal state."""
+        run_id = request.run_id or ""
+        if not run_id:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "run_id is required"
+            )
+            return
+
+        cancel_event = self._register(run_id)
+        try:
+            provider = self._get_provider()
+            model = request.model or provider.model
+
+            from runtime.server.runner import build_registry
+
+            registry = build_registry(request.workspace or ".")
+
+            events: Iterator[pb.RunEvent] = execute(
+                run_id=run_id,
+                task_id=request.task_id,
+                workspace=request.workspace or ".",
+                prompt=request.prompt,
+                model=model,
+                max_steps=request.max_steps,
+                provider=provider,
+                registry=registry,
+                auto_approve=self._auto_approve,
+                stop=cancel_event.is_set,
+            )
+            yield from events
+        finally:
+            self._unregister(run_id)
+
+    def CancelRun(
+        self, request: pb.CancelRunRequest, context: grpc.ServicerContext
+    ) -> pb.CancelRunResponse:
+        """Request cancellation of an in-flight run."""
+        with self._cancels_lock:
+            event = self._cancels.get(request.run_id)
+        if event is None:
+            return pb.CancelRunResponse(accepted=False)
+        event.set()
+        log.info(
+            "cancel requested for run %s: %s", request.run_id, request.reason
+        )
+        return pb.CancelRunResponse(accepted=True)

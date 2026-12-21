@@ -1,6 +1,6 @@
 
 example/
-config.py
+/config.py
 __pycache__
 *.pyc
 .workbuddy/

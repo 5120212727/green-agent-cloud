@@ -125,6 +125,25 @@ RunEvent = {event_id, run_id, sequence, event_type, step_id, payload, created_at
 - Cancellation is best-effort via `CancelRun`, surfacing as a `run.cancelled`
   event on the stream.
 
+### Python server (`runtime/server/`)
+
+The Runtime's gRPC server implements the contract and bridges it to the same
+agent loop the CLI drives (`agent.agent.run_agent`):
+
+- `runner.py` — turns a `RunRequest` into a provider + tool registry + a
+  non-interactive permission policy, runs the loop with an `EventSink` that
+  captures structured events, and yields them as protobuf `RunEvent`s.
+- `service.py` — the `AgentRuntimeService` servicer: `ExecuteRun` streams the
+  run's events and `CancelRun` sets a per-run flag that the loop polls via its
+  `stop` callback. It keeps an in-flight run registry and shares one provider
+  across runs.
+- `gen/` — the generated gRPC stubs (checked in; regenerate with
+  `runtime/server/gen/generate.py`).
+
+Start it with `python -m runtime.server` (default `localhost:50051`, model
+credentials from `config.py`). Remote runs are non-interactive, so anything
+the permission policy cannot resolve locally is denied rather than prompting.
+
 ## Request Lifecycle
 
 1. A frontend creates or resumes a `Session`.

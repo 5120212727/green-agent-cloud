@@ -91,13 +91,18 @@ The `go_package` option pins the output to
 ### Python (Runtime)
 
 ```bash
-python -m grpc_tools.protoc \
-  -I proto --python_out=runtime/grpc --grpc_python_out=runtime/grpc \
-  proto/agent_runtime.proto
+# Requires grpcio-tools: pip install grpcio-tools
+python runtime/server/gen/generate.py
 ```
 
-The generated `*_pb2.py` / `*_pb2_grpc.py` are build artifacts and are not
-committed; the runtime imports them from `runtime/grpc/`.
+The generated `*_pb2.py` / `*_pb2_grpc.py` / `*_pb2.pyi` live under
+`runtime/server/gen/agentruntime/v1/` and are checked in so the Runtime (and
+its tests) can import them without a protoc toolchain. Regenerate with the
+script above whenever `agent_runtime.proto` changes.
+
+The Runtime gRPC server is `python -m runtime.server` (see
+`runtime/server/README.md`); it streams each run's events back to the Go
+control plane over this contract.
 
 ## Versioning
 

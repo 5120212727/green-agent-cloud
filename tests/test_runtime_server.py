@@ -1,0 +1,191 @@
+"""The Runtime gRPC server: event bridging and the AgentRuntime service.
+
+Covers the Python side of the gRPC contract end to end, using an in-process
+gRPC server (a real ``grpc.server`` on a random port) so the servicer, the
+generated stub, and the event bridge are exercised together without the Go
+control plane.
+
+The runner bridge is tested directly with a fake provider, mirroring how
+``test_runtime_events`` drives the loop without a network.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import grpc
+import pytest
+
+from runtime.agent_core.domain import AgentEvent, EventType
+from runtime.server.gen.agentruntime.v1 import agent_runtime_pb2 as pb
+from runtime.server.gen.agentruntime.v1 import agent_runtime_pb2_grpc as pbgrpc
+from runtime.server.runner import _event_to_proto, execute
+from tests.test_agent import (
+    FakeMessage,
+    FakeProvider,
+    make_tool,
+    reply,
+    tool_call,
+)
+
+ECHO = make_tool("echo", lambda args: f"echo:{args.get('text', '')}")
+
+
+class TestEventToProto:
+    def test_fields_map_one_to_one(self) -> None:
+        event = AgentEvent(
+            run_id="run-1",
+            sequence=7,
+            event_type=EventType.TOOL_CALLED,
+            step_id="step-1",
+            payload={"name": "echo", "args": {"text": "hi"}},
+        )
+        proto = _event_to_proto(event)
+        assert proto.event_id == event.id
+        assert proto.run_id == "run-1"
+        assert proto.sequence == 7
+        assert proto.event_type == "tool.called"
+        assert proto.step_id == "step-1"
+        assert json.loads(proto.payload) == {
+            "name": "echo",
+            "args": {"text": "hi"},
+        }
+        assert proto.created_at == event.created_at
+
+    def test_empty_step_id_is_empty_string(self) -> None:
+        event = AgentEvent(
+            run_id="r", sequence=1, event_type=EventType.RUN_CREATED
+        )
+        assert _event_to_proto(event).step_id == ""
+
+
+class TestExecuteBridge:
+    def test_happy_path_yields_terminal_run_completed(self) -> None:
+        call = tool_call("c1", "echo", {"text": "hi"})
+        provider = FakeProvider(
+            [reply(FakeMessage(None, [call])), reply(FakeMessage("done"))]
+        )
+        events = list(
+            execute(
+                run_id="run-1",
+                task_id="task-1",
+                workspace=".",
+                prompt="do it",
+                model="fake",
+                max_steps=30,
+                provider=provider,
+                registry={"echo": ECHO},
+            )
+        )
+        kinds = [e.event_type for e in events]
+        assert kinds[0] == "run.created"
+        assert kinds[-1] == "run.completed"
+        assert "tool.called" in kinds
+        assert "tool.completed" in kinds
+        # sequence is contiguous across the bridge
+        assert [e.sequence for e in events] == list(range(1, len(events) + 1))
+
+    def test_every_event_carries_the_request_run_id(self) -> None:
+        provider = FakeProvider([reply(FakeMessage("done"))])
+        events = list(
+            execute(
+                run_id="run-abc",
+                task_id="",
+                workspace=".",
+                prompt="hi",
+                model="fake",
+                max_steps=30,
+                provider=provider,
+                registry={},
+            )
+        )
+        assert events
+        assert all(e.run_id == "run-abc" for e in events)
+
+    def test_stop_callback_cancels_the_run(self) -> None:
+        call = tool_call("c1", "echo", {})
+        provider = FakeProvider([reply(FakeMessage(None, [call]))] * 5)
+        polls = iter([False, True])
+        events = list(
+            execute(
+                run_id="run-1",
+                task_id="",
+                workspace=".",
+                prompt="hi",
+                model="fake",
+                max_steps=30,
+                provider=provider,
+                registry={"echo": ECHO},
+                stop=lambda: next(polls),
+            )
+        )
+        assert events[-1].event_type == "run.cancelled"
+
+    def test_crash_synthesizes_run_failed(self) -> None:
+        class Boom:
+            model = "boom"
+
+            def respond(self, messages: Any, tools: Any = None) -> Any:
+                raise RuntimeError("boom")
+
+        events = list(
+            execute(
+                run_id="run-1",
+                task_id="",
+                workspace=".",
+                prompt="hi",
+                model="boom",
+                max_steps=30,
+                provider=Boom(),
+                registry={},
+            )
+        )
+        assert events[-1].event_type == "run.failed"
+
+
+class TestAgentRuntimeService:
+    """End-to-end: a real in-process gRPC server + generated stub."""
+
+    @pytest.fixture()
+    def channel(self):
+        from concurrent import futures
+
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+        # import here to avoid a top-level dependency on the servicer
+        from runtime.server.service import AgentRuntimeService
+
+        pbgrpc.add_AgentRuntimeServicer_to_server(AgentRuntimeService(), server)
+        port = server.add_insecure_port("localhost:0")
+        server.start()
+        try:
+            yield grpc.insecure_channel(f"localhost:{port}")
+        finally:
+            server.stop(grace=0.1)
+
+    def test_execute_run_streams_events(self, channel) -> None:
+        stub = pbgrpc.AgentRuntimeStub(channel)
+        events = list(
+            stub.ExecuteRun(
+                pb.RunRequest(
+                    run_id="run-1",
+                    task_id="task-1",
+                    workspace=".",
+                    prompt="hi",
+                    model="fake",
+                    max_steps=30,
+                )
+            )
+        )
+        # The servicer builds a real provider from config.py, which is absent
+        # in CI; the run therefore fails fast rather than streaming a full
+        # happy path. What matters here is that the stream yields a terminal
+        # event (run.failed) and closes cleanly, proving the RPC round-trips.
+        assert events
+        assert events[0].event_type == "run.created"
+        assert events[-1].event_type in {"run.failed", "run.completed"}
+
+    def test_cancel_unknown_run_is_accepted_false(self, channel) -> None:
+        stub = pbgrpc.AgentRuntimeStub(channel)
+        resp = stub.CancelRun(pb.CancelRunRequest(run_id="nope"))
+        assert resp.accepted is False

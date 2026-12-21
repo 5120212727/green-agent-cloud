@@ -10,6 +10,11 @@ dependencies = []
 tui = [
     "textual>=1.0",
 ]
+# The remote Agent Runtime gRPC server (python -m runtime.server).
+server = [
+    "grpcio>=1.60",
+    "protobuf>=4.25",
+]
 
 [dependency-groups]
 dev = [
@@ -17,6 +22,8 @@ dev = [
     "ruff>=0.6",
     "mypy>=1.10",
     "textual>=1.0",
+    "grpcio>=1.60",
+    "grpcio-tools>=1.60",
 ]
 
 [tool.uv]
@@ -33,6 +40,7 @@ pythonpath = ["."]
 [tool.ruff]
 target-version = "py311"
 line-length = 80
+exclude = ["runtime/server/gen"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM"]
@@ -42,3 +50,8 @@ python_version = "3.11"
 files = ["agent", "tools", "runtime", "cli.py", "start.py", "tui.py"]
 strict = true
 ignore_missing_imports = true
+exclude = ["runtime/server/gen"]
+
+[[tool.mypy.overrides]]
+module = "runtime.server.gen.*"
+ignore_errors = true

@@ -1,0 +1,68 @@
+# Python Agent Runtime — gRPC Server
+
+The remote, schedulable side of Green Agent Cloud. This package exposes the
+`agentruntime.v1.AgentRuntime` service from `proto/agent_runtime.proto`, so the
+Go control plane (`server/`) can start a run and stream its structured events
+back over gRPC.
+
+## What it does
+
+- **`ExecuteRun`** (server streaming): starts a run for a prompt in a
+  workspace and streams `RunEvent` messages until the run reaches a terminal
+  state (`run.completed` / `run.failed` / `run.cancelled`), then closes with
+  OK.
+- **`CancelRun`** (unary): sets a per-run cancellation flag; the run loop
+  polls it between steps and emits `run.cancelled`. Cancelling an unknown run
+  is not an error (`accepted=false`).
+
+The run itself is the same agent loop the CLI uses (`agent.agent.run_agent`),
+wired through `runtime.agent_core` so every event is a structured, sequenced
+record. The server reuses `config.py` at the repo root for model credentials,
+exactly like `start.py`.
+
+## Layout
+
+```text
+runtime/server/
+  __main__.py        entry point: python -m runtime.server
+  config.py          env-driven config (listen addr, workers, auto-approve)
+  service.py         the gRPC AgentRuntime servicer + in-flight run registry
+  runner.py          bridges RunRequest -> run_agent -> protobuf RunEvent
+  gen/               generated gRPC stubs (agentruntime/v1, checked in)
+```
+
+## Run
+
+```bash
+# 1. configure model credentials (same file the CLI uses)
+#    config.py -> API_KEY / BASE_URL / MODEL
+
+# 2. start the runtime
+python -m runtime.server
+# -> listening on localhost:50051 (override with RUNTIME_LISTEN_ADDR)
+```
+
+Environment variables (see `runtime/server/config.py`):
+
+| Variable               | Default          | Meaning                          |
+|------------------------|------------------|----------------------------------|
+| `RUNTIME_LISTEN_ADDR`  | `localhost:50051`| gRPC listen address              |
+| `RUNTIME_AUTO_APPROVE` | unset            | `1`/`true`/`yes` auto-approves   |
+| `RUNTIME_MAX_WORKERS`  | `8`              | thread pool size                 |
+
+> Remote runs are non-interactive: anything the permission policy cannot
+> resolve locally (e.g. a dangerous command, or a write outside a git
+> workspace) is **denied** rather than prompting. Set `RUNTIME_AUTO_APPROVE=1`
+> to auto-approve recoverable actions, matching the CLI's `--yes`.
+
+## Contract
+
+The wire format is defined once in `proto/agent_runtime.proto`. Regenerate the
+Python stubs after changing it:
+
+```bash
+python runtime/server/gen/generate.py
+```
+
+The generated files are committed, so neither the Runtime nor its tests need a
+protoc toolchain at import time.

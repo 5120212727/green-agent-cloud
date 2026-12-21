@@ -224,6 +224,8 @@ agent/permissions.py approval policy
 agent/shellcheck.py  shell command heuristics (dangerous? stays inside?)
 agent/workspace.py   path containment
 agent/command.py     subprocess runner
+runtime/agent_core/  remote-schedulable runtime: domain model, sinks, ledger
+runtime/{planner,executor,reviewer,providers,tools}/  phase 2+ placeholders
 tools/{name}/        one directory per tool: {name}.json + {name}.py
 tests/               pytest suite, runs offline
 ```

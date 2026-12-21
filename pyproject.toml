@@ -39,6 +39,6 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM"]
 
 [tool.mypy]
 python_version = "3.11"
-files = ["agent", "tools", "cli.py", "start.py", "tui.py"]
+files = ["agent", "tools", "runtime", "cli.py", "start.py", "tui.py"]
 strict = true
 ignore_missing_imports = true

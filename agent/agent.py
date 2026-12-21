@@ -24,9 +24,12 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from agent.tools import Args, Tool, definitions
+
+if TYPE_CHECKING:
+    from runtime.agent_core.sink import EventSink
 
 INSTRUCTIONS_FILE = Path(__file__).with_name("instructions.md")
 INSTRUCTIONS = INSTRUCTIONS_FILE.read_text(encoding="utf-8").strip()
@@ -221,24 +224,45 @@ def run_agent(
     on_event: OnEvent | None = None,
     prior_messages: Sequence[Message] | None = None,
     stop: Callable[[], bool] | None = None,
+    run_id: str | None = None,
+    sink: EventSink | None = None,
 ) -> AgentResult:
     """Run the tool loop until the model answers without tool calls.
 
     `stop` is polled before each step; when it returns True the loop ends
     with AgentError("Stopped by user.") and a history that is consistent
     (every tool call so far has its result), so the chat can continue.
+
+    When `run_id`/`sink` are provided the loop also emits structured
+    :class:`runtime.agent_core.domain.AgentEvent` records (with a
+    monotonically increasing ``sequence``) through an event ledger, so the
+    same run can be observed by the remote control plane while the legacy
+    ``on_event`` dict stream keeps driving the local frontends.
     """
+    from runtime.agent_core.domain import EventType
+    from runtime.agent_core.ledger import EventLedger
+
+    ledger: EventLedger | None = None
+    if run_id is not None or sink is not None:
+        ledger = EventLedger(run_id or "", sinks=[] if sink is None else [sink])
 
     def emit(kind: str, data: dict[str, Any]) -> None:
         if on_event is not None:
             on_event({"type": kind, **data})
+        if ledger is not None:
+            _emit_structured(ledger, kind, data)
 
     messages = initial_messages(task, instructions, prior_messages)
     context = ToolContext(registry, permissions, emit)
     tools = definitions(registry)
 
+    if ledger is not None:
+        ledger.emit(EventType.RUN_STARTED, {"task": task})
+
     for step in range(1, max_steps + 1):
         if stop is not None and stop():
+            if ledger is not None:
+                ledger.emit(EventType.RUN_CANCELLED)
             raise AgentError("Stopped by user.", messages)
         model = provider.model
         emit("step", {"step": step, "max_steps": max_steps, "model": model})
@@ -247,6 +271,8 @@ def run_agent(
         choices = _field(response, "choices") or []
         message = _field(choices[0], "message") if choices else None
         if message is None:
+            if ledger is not None:
+                ledger.emit(EventType.RUN_FAILED, {"error": "no message"})
             raise AgentError("Model returned no message.", messages)
 
         messages.append(message_to_dict(message))
@@ -256,6 +282,8 @@ def run_agent(
         if not calls:
             final_text = text or EMPTY_REPLY
             emit("assistant", {"text": final_text})
+            if ledger is not None:
+                ledger.emit(EventType.RUN_COMPLETED, {"text": final_text})
             return AgentResult(text=final_text, messages=messages)
         if text:
             emit("assistant", {"text": text})
@@ -263,6 +291,51 @@ def run_agent(
         for call in calls:
             messages.append(run_tool_call(call, context))
 
+    if ledger is not None:
+        ledger.emit(EventType.RUN_FAILED, {"error": "max steps exceeded"})
     raise AgentError(
         f"Agent exceeded the maximum of {max_steps} steps.", messages
     )
+
+
+def _emit_structured(ledger: object, kind: str, data: dict[str, Any]) -> None:
+    """Map a legacy event kind to a structured event on the ledger.
+
+    Kept separate from the loop so the mapping stays in one place; the
+    ledger's ``emit`` assigns the run-scoped sequence.
+    """
+    from runtime.agent_core.domain import EventType, ToolStatus
+
+    ledger_emit = ledger.emit  # type: ignore[attr-defined]
+    if kind == "step":
+        ledger_emit(
+            EventType.STEP_STARTED,
+            {
+                "step": data.get("step"),
+                "max_steps": data.get("max_steps"),
+                "model": data.get("model"),
+            },
+        )
+    elif kind == "assistant":
+        ledger_emit(EventType.PLAN_CREATED, {"text": data.get("text")})
+    elif kind == "tool":
+        ledger_emit(
+            EventType.TOOL_CALLED,
+            {
+                "name": data.get("name"),
+                "args": data.get("args"),
+                "args_text": data.get("args_text"),
+            },
+        )
+    elif kind == "result":
+        status = data.get("status")
+        ledger_emit(
+            EventType.TOOL_COMPLETED,
+            {
+                "name": data.get("name"),
+                "status": status,
+                "preview": data.get("preview"),
+            },
+        )
+        if status == ToolStatus.DENIED.value:
+            ledger_emit(EventType.APPROVAL_REJECTED, {"name": data.get("name")})

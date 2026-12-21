@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
@@ -10,6 +9,7 @@ import pytest
 from agent.textfile import replace_unique, truncate_middle
 from agent.tools import Tool
 from agent.workspace import WorkspaceError
+from tests.conftest import make_symlink
 
 
 @pytest.fixture()
@@ -300,7 +300,7 @@ class TestDelete:
         assert (project / "docs").is_dir()
 
     def test_refuses_symlink(self, delete: Tool, project: Path) -> None:
-        os.symlink(project / "README.md", project / "link.md")
+        make_symlink(project / "README.md", project / "link.md")
         with pytest.raises(ValueError, match="Not a regular file"):
             delete.execute({"path": "link.md"})
         assert (project / "README.md").exists()

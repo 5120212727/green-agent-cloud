@@ -1,9 +1,19 @@
-# Green Agent
+# Green Agent Cloud
 
-A coding agent for your terminal. Point it at a project, describe a task, and
-it reads the code, searches it, makes edits, and runs your tests — asking
-before anything risky. Works with any OpenAI-compatible API: OpenAI, Gemini,
-Ollama (cloud or local), or a self-hosted server.
+A coding agent for your terminal, evolving toward a remote, schedulable
+agent platform. Point it at a project, describe a task, and it reads the
+code, searches it, makes edits, and runs your tests — asking before anything
+risky. Works with any OpenAI-compatible API: OpenAI, Gemini, Ollama (cloud or
+local), or a self-hosted server.
+
+The repository currently ships two layers:
+
+- **Local agent runtime** — the terminal CLI/TUI you can run today.
+- **Remote-controllable runtime** — a domain model, event ledger, and event
+  sinks under `runtime/` that let a control plane (Go API, phase 2+) observe
+  and schedule runs over a stable, structured event contract.
+
+See [docs/architecture.md](docs/architecture.md) for the full design.
 
 ![Green Agent in full-screen mode: project tree, file viewer, chat](assets/tui.png)
 
@@ -28,7 +38,7 @@ Ollama (cloud or local), or a self-hosted server.
 Python 3.11 or newer.
 
 ```bash
-git clone https://github.com/w512/green-agent.git && cd green-agent
+git clone https://github.com/5120212727/green-agent-cloud.git && cd green-agent-cloud
 uv sync                 # runtime has no vendor SDK dependency
 uv sync --extra tui     # optional: full-screen mode (adds Textual)
 python start.py         # first run creates config.py and asks you to fill it in
@@ -163,7 +173,9 @@ the session, or press Enter to deny. A denied call is reported to the model,
 which is instructed not to retry or work around it.
 
 Outside a git repository every write and command asks. `--yes` turns all
-prompts off — use it in disposable environments only.
+prompts off **except** for dangerous commands (`rm -rf`, `sudo`, `curl`/
+`wget`, destructive `git`, inline interpreters, ...), which still require
+approval regardless of `--yes`. Use `--yes` only in disposable environments.
 
 ## Configuration
 
@@ -224,6 +236,8 @@ agent/permissions.py approval policy
 agent/shellcheck.py  shell command heuristics (dangerous? stays inside?)
 agent/workspace.py   path containment
 agent/command.py     subprocess runner
+runtime/agent_core/  remote-schedulable runtime: domain model, sinks, ledger
+runtime/{planner,executor,reviewer,providers,tools}/  phase 2+ placeholders
 tools/{name}/        one directory per tool: {name}.json + {name}.py
 tests/               pytest suite, runs offline
 ```

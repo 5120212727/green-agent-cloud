@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
 
 from agent.tools import Tool
 from agent.workspace import WorkspaceError
+from tests.conftest import make_symlink
 
 
 @pytest.fixture()
@@ -100,6 +100,6 @@ def test_path_escape(grep: Tool) -> None:
 
 
 def test_symlink_target_is_rejected(grep: Tool, project: Path) -> None:
-    os.symlink(project / "README.md", project / "link.md")
+    make_symlink(project / "README.md", project / "link.md")
     with pytest.raises(ValueError, match="Not a file or directory"):
         grep.execute({"pattern": "x", "path": "link.md"})

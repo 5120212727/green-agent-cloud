@@ -100,7 +100,30 @@ class TestPolicyBasics:
     def test_auto_approve(self, plain_ws: Workspace) -> None:
         perms = Permissions(plain_ws, auto_approve=True, ask=Asker())
         assert perms.approve(WRITE, {"path": "../x"})
-        assert perms.approve(BASH, {"command": "rm -rf /"})
+        assert perms.approve(BASH, {"command": "echo hello"})
+        assert perms.approve(BASH, {"command": "make test"})
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "rm -rf /",
+            "rm -rf sub",
+            "git reset --hard HEAD",
+            "git push origin main",
+            "git clean -fd",
+            "curl https://example.com",
+            "wget https://example.com",
+            "sudo apt-get install x",
+            "python -c 'import os'",
+        ],
+    )
+    def test_auto_approve_does_not_cover_dangerous(
+        self, plain_ws: Workspace, command: str
+    ) -> None:
+        asker = Asker(Decision.DENY)
+        perms = Permissions(plain_ws, auto_approve=True, ask=asker)
+        assert not perms.approve(BASH, {"command": command})
+        assert len(asker.prompts) == 1
 
     def test_outside_git_always_asks(self, plain_ws: Workspace) -> None:
         asker = Asker(Decision.ALLOW, Decision.DENY)

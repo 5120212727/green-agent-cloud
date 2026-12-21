@@ -2,10 +2,11 @@
 
 Layers, evaluated in order for a tool with `needs_approval=True`:
 
-1. `auto_approve=True` allows everything (non-interactive runs).
-2. Shell commands matching a dangerous pattern (destructive git, rm -rf,
-   sudo, network transfer, inline interpreters, ...) always ask, even if
-   the user chose "always" for the tool earlier.
+1. Shell commands matching a dangerous pattern (destructive git, rm -rf,
+   sudo, network transfer, inline interpreters, ...) always ask, even
+   under `auto_approve` (--yes) or when the user chose "always" for the
+   tool earlier.
+2. `auto_approve=True` allows everything else (non-interactive runs).
 3. A tool the user approved with "always" in this session is allowed.
 4. Inside the trust root - the workspace, when it lives in a git
    repository - the action is allowed if git can undo it:
@@ -79,26 +80,39 @@ class Permissions:
         self._always: set[str] = set()
 
     def approve(self, tool: Tool, args: Args) -> bool:
-        if not tool.needs_approval(args) or self.auto_approve:
+        if not tool.needs_approval(args):
             return True
 
         kind = tool.trust(args)
+
+        # Dangerous shell commands are always gated, even under
+        # `auto_approve` (--yes): destructive git, rm -rf, sudo, network
+        # transfer, and inline interpreters must never be silently allowed.
+        # The check runs before the auto-approve shortcut so a dangerous
+        # command cannot slip through on a non-interactive run.
         reason = None
         if kind == "command":
             command = args.get("command")
             if isinstance(command, str):
                 reason = dangerous_command(command)
 
-        if reason is None:
-            if tool.name in self._always:
+        if reason is not None:
+            description = f"{tool.describe(args)}  [{reason}]"
+            decision = self._ask(description)
+            if decision is Decision.ALWAYS:
+                self._always.add(tool.name)
                 return True
-            if self._recoverable(kind, args):
-                return True
+            return decision is Decision.ALLOW
 
-        description = tool.describe(args)
-        if reason:
-            description = f"{description}  [{reason}]"
-        decision = self._ask(description)
+        if self.auto_approve:
+            return True
+
+        if tool.name in self._always:
+            return True
+        if self._recoverable(kind, args):
+            return True
+
+        decision = self._ask(tool.describe(args))
         if decision is Decision.ALWAYS:
             self._always.add(tool.name)
             return True

@@ -76,6 +76,7 @@ class EventType(enum.StrEnum):
     RUN_CREATED = "run.created"
     RUN_STARTED = "run.started"
     PLAN_CREATED = "plan.created"
+    ASSISTANT_MESSAGE = "assistant.message"
     STEP_STARTED = "step.started"
     STEP_COMPLETED = "step.completed"
     STEP_FAILED = "step.failed"

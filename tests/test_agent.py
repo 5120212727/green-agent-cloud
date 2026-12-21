@@ -224,12 +224,11 @@ class TestRunAgent:
         ]
         assert result.messages[0]["content"] == "SYS"
         assert [e["type"] for e in events] == ["step", "assistant"]
-        assert events[0] == {
-            "type": "step",
-            "step": 1,
-            "max_steps": 30,
-            "model": "fake",
-        }
+        step_event = events[0]
+        assert step_event["step"] == 1
+        assert step_event["max_steps"] == 30
+        assert step_event["model"] == "fake"
+        assert step_event["step_id"]  # a fresh step id is attached
         # tools definitions are sent to the provider
         assert {t["function"]["name"] for t in provider.calls[0][1]} == {
             "echo",
@@ -258,12 +257,11 @@ class TestRunAgent:
             "step",
             "assistant",
         ]
-        assert events[1] == {
-            "type": "tool",
-            "name": "echo",
-            "args": {"text": "hi"},
-            "args_text": '{"text": "hi"}',
-        }
+        assert events[1]["type"] == "tool"
+        assert events[1]["name"] == "echo"
+        assert events[1]["args"] == {"text": "hi"}
+        assert events[1]["args_text"] == '{"text": "hi"}'
+        assert events[1]["call_id"] == "c1"
         assert events[2]["status"] == "ok"
         assert events[2]["preview"] == "echo:hi"
         # second request carries the full history so far

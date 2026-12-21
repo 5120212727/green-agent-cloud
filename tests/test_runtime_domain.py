@@ -139,11 +139,13 @@ class TestEnums:
         assert RunStatus.CANCELLED.value == "cancelled"
 
     def test_event_type_coverage(self) -> None:
-        # The first-version event set from the design doc (section 9).
+        # The first-version event set from the design doc (section 9) plus
+        # ``assistant.message`` for plain model replies.
         expected = {
             "run.created",
             "run.started",
             "plan.created",
+            "assistant.message",
             "step.started",
             "step.completed",
             "step.failed",

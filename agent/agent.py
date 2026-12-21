@@ -167,10 +167,19 @@ def run_tool_call(call: object, context: ToolContext) -> Message:
     function = _field(call, "function")
     name = _field(function, "name")
     args_text = _field(function, "arguments")
+    call_id = _field(call, "id")
     tool = context.registry.get(name) if isinstance(name, str) else None
     args = parse_tool_args(args_text)
 
-    context.emit("tool", {"name": name, "args": args, "args_text": args_text})
+    context.emit(
+        "tool",
+        {
+            "name": name,
+            "args": args,
+            "args_text": args_text,
+            "call_id": call_id,
+        },
+    )
 
     result: object
     try:
@@ -193,11 +202,12 @@ def run_tool_call(call: object, context: ToolContext) -> Message:
             "args": args,
             "status": result_status(rendered),
             "preview": rendered[:LOG_RESULT_CHARS],
+            "call_id": call_id,
         },
     )
     return {
         "role": "tool",
-        "tool_call_id": _field(call, "id"),
+        "tool_call_id": call_id,
         "content": rendered,
     }
 
@@ -233,18 +243,20 @@ def run_agent(
     with AgentError("Stopped by user.") and a history that is consistent
     (every tool call so far has its result), so the chat can continue.
 
-    When `run_id`/`sink` are provided the loop also emits structured
+    When `sink` is provided the loop also emits structured
     :class:`runtime.agent_core.domain.AgentEvent` records (with a
     monotonically increasing ``sequence``) through an event ledger, so the
     same run can be observed by the remote control plane while the legacy
-    ``on_event`` dict stream keeps driving the local frontends.
+    ``on_event`` dict stream keeps driving the local frontends. ``run_id``
+    is auto-generated when not supplied, so every structured event carries
+    a real run id.
     """
-    from runtime.agent_core.domain import EventType
-    from runtime.agent_core.ledger import EventLedger
+    from runtime.agent_core.domain import EventType, new_id
+    from runtime.agent_core.ledger import new_ledger
 
-    ledger: EventLedger | None = None
-    if run_id is not None or sink is not None:
-        ledger = EventLedger(run_id or "", sinks=[] if sink is None else [sink])
+    ledger = None
+    if sink is not None:
+        ledger = new_ledger(run_id or new_id(), sinks=[sink])
 
     def emit(kind: str, data: dict[str, Any]) -> None:
         if on_event is not None:
@@ -265,9 +277,27 @@ def run_agent(
                 ledger.emit(EventType.RUN_CANCELLED)
             raise AgentError("Stopped by user.", messages)
         model = provider.model
-        emit("step", {"step": step, "max_steps": max_steps, "model": model})
+        step_id = new_id()
+        emit(
+            "step",
+            {
+                "step": step,
+                "max_steps": max_steps,
+                "model": model,
+                "step_id": step_id,
+            },
+        )
 
-        response = provider.respond(messages, tools)
+        try:
+            response = provider.respond(messages, tools)
+        except Exception as error:  # model/network failure surfaces as an event
+            if ledger is not None:
+                ledger.emit(
+                    EventType.RUN_FAILED,
+                    {"error": str(error), "error_type": type(error).__name__},
+                )
+            raise
+
         choices = _field(response, "choices") or []
         message = _field(choices[0], "message") if choices else None
         if message is None:
@@ -283,6 +313,11 @@ def run_agent(
             final_text = text or EMPTY_REPLY
             emit("assistant", {"text": final_text})
             if ledger is not None:
+                ledger.emit(
+                    EventType.STEP_COMPLETED,
+                    {"step": step, "step_id": step_id},
+                    step_id=step_id,
+                )
                 ledger.emit(EventType.RUN_COMPLETED, {"text": final_text})
             return AgentResult(text=final_text, messages=messages)
         if text:
@@ -290,6 +325,20 @@ def run_agent(
 
         for call in calls:
             messages.append(run_tool_call(call, context))
+
+        if ledger is not None:
+            ledger.emit(
+                EventType.STEP_COMPLETED,
+                {"step": step, "step_id": step_id},
+                step_id=step_id,
+            )
+            ledger.checkpoint(
+                step_id,
+                {
+                    "step": step,
+                    "message_count": len(messages),
+                },
+            )
 
     if ledger is not None:
         ledger.emit(EventType.RUN_FAILED, {"error": "max steps exceeded"})
@@ -302,7 +351,9 @@ def _emit_structured(ledger: object, kind: str, data: dict[str, Any]) -> None:
     """Map a legacy event kind to a structured event on the ledger.
 
     Kept separate from the loop so the mapping stays in one place; the
-    ledger's ``emit`` assigns the run-scoped sequence.
+    ledger's ``emit`` assigns the run-scoped sequence. Structured events
+    carry ``call_id``/``step_id`` from the legacy data where present, so a
+    ``tool.completed`` can be paired with its ``tool.called``.
     """
     from runtime.agent_core.domain import EventType, ToolStatus
 
@@ -315,13 +366,17 @@ def _emit_structured(ledger: object, kind: str, data: dict[str, Any]) -> None:
                 "max_steps": data.get("max_steps"),
                 "model": data.get("model"),
             },
+            step_id=data.get("step_id"),
         )
     elif kind == "assistant":
-        ledger_emit(EventType.PLAN_CREATED, {"text": data.get("text")})
+        # A plain assistant reply is not a plan; the real Planner Agent will
+        # emit ``plan.created`` itself in a later phase.
+        ledger_emit(EventType.ASSISTANT_MESSAGE, {"text": data.get("text")})
     elif kind == "tool":
         ledger_emit(
             EventType.TOOL_CALLED,
             {
+                "call_id": data.get("call_id"),
                 "name": data.get("name"),
                 "args": data.get("args"),
                 "args_text": data.get("args_text"),
@@ -332,10 +387,14 @@ def _emit_structured(ledger: object, kind: str, data: dict[str, Any]) -> None:
         ledger_emit(
             EventType.TOOL_COMPLETED,
             {
+                "call_id": data.get("call_id"),
                 "name": data.get("name"),
                 "status": status,
                 "preview": data.get("preview"),
             },
         )
         if status == ToolStatus.DENIED.value:
-            ledger_emit(EventType.APPROVAL_REJECTED, {"name": data.get("name")})
+            ledger_emit(
+                EventType.APPROVAL_REJECTED,
+                {"call_id": data.get("call_id"), "name": data.get("name")},
+            )

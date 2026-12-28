@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x13\x61gent_runtime.proto\x12\x0f\x61gentruntime.v1\"r\n\nRunRequest\x12\x0e\n\x06run_id\x18\x01 \x01(\t\x12\x0f\n\x07task_id\x18\x02 \x01(\t\x12\x11\n\tworkspace\x18\x03 \x01(\t\x12\x0e\n\x06prompt\x18\x04 \x01(\t\x12\r\n\x05model\x18\x05 \x01(\t\x12\x11\n\tmax_steps\x18\x06 \x01(\x05\"\x88\x01\n\x08RunEvent\x12\x10\n\x08\x65vent_id\x18\x01 \x01(\t\x12\x0e\n\x06run_id\x18\x02 \x01(\t\x12\x10\n\x08sequence\x18\x03 \x01(\x03\x12\x12\n\nevent_type\x18\x04 \x01(\t\x12\x0f\n\x07step_id\x18\x05 \x01(\t\x12\x0f\n\x07payload\x18\x06 \x01(\x0c\x12\x12\n\ncreated_at\x18\x07 \x01(\t\"2\n\x10\x43\x61ncelRunRequest\x12\x0e\n\x06run_id\x18\x01 \x01(\t\x12\x0e\n\x06reason\x18\x02 \x01(\t\"%\n\x11\x43\x61ncelRunResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08\x32\xf8\x01\n\x0c\x41gentRuntime\x12\x46\n\nExecuteRun\x12\x1b.agentruntime.v1.RunRequest\x1a\x19.agentruntime.v1.RunEvent0\x01\x12L\n\x0e\x45xecuteGuarded\x12\x1b.agentruntime.v1.RunRequest\x1a\x19.agentruntime.v1.RunEvent(\x01\x30\x01\x12R\n\tCancelRun\x12!.agentruntime.v1.CancelRunRequest\x1a\".agentruntime.v1.CancelRunResponseBSZQgithub.com/5120212727/green-agent-cloud/server/gen/agentruntime/v1;agentruntimev1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x13\x61gent_runtime.proto\x12\x0f\x61gentruntime.v1\"\x89\x01\n\nRunRequest\x12\x0e\n\x06run_id\x18\x01 \x01(\t\x12\x0f\n\x07task_id\x18\x02 \x01(\t\x12\x11\n\tworkspace\x18\x03 \x01(\t\x12\x0e\n\x06prompt\x18\x04 \x01(\t\x12\r\n\x05model\x18\x05 \x01(\t\x12\x11\n\tmax_steps\x18\x06 \x01(\x05\x12\x15\n\rtool_event_id\x18\x07 \x01(\t\"\x88\x01\n\x08RunEvent\x12\x10\n\x08\x65vent_id\x18\x01 \x01(\t\x12\x0e\n\x06run_id\x18\x02 \x01(\t\x12\x10\n\x08sequence\x18\x03 \x01(\x03\x12\x12\n\nevent_type\x18\x04 \x01(\t\x12\x0f\n\x07step_id\x18\x05 \x01(\t\x12\x0f\n\x07payload\x18\x06 \x01(\x0c\x12\x12\n\ncreated_at\x18\x07 \x01(\t\"2\n\x10\x43\x61ncelRunRequest\x12\x0e\n\x06run_id\x18\x01 \x01(\t\x12\x0e\n\x06reason\x18\x02 \x01(\t\"%\n\x11\x43\x61ncelRunResponse\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\x08\x32\xf8\x01\n\x0c\x41gentRuntime\x12\x46\n\nExecuteRun\x12\x1b.agentruntime.v1.RunRequest\x1a\x19.agentruntime.v1.RunEvent0\x01\x12L\n\x0e\x45xecuteGuarded\x12\x1b.agentruntime.v1.RunRequest\x1a\x19.agentruntime.v1.RunEvent(\x01\x30\x01\x12R\n\tCancelRun\x12!.agentruntime.v1.CancelRunRequest\x1a\".agentruntime.v1.CancelRunResponseBSZQgithub.com/5120212727/green-agent-cloud/server/gen/agentruntime/v1;agentruntimev1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -32,14 +32,14 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'agent_runtime_pb2', _global
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'ZQgithub.com/5120212727/green-agent-cloud/server/gen/agentruntime/v1;agentruntimev1'
-  _globals['_RUNREQUEST']._serialized_start=40
-  _globals['_RUNREQUEST']._serialized_end=154
-  _globals['_RUNEVENT']._serialized_start=157
-  _globals['_RUNEVENT']._serialized_end=293
-  _globals['_CANCELRUNREQUEST']._serialized_start=295
-  _globals['_CANCELRUNREQUEST']._serialized_end=345
-  _globals['_CANCELRUNRESPONSE']._serialized_start=347
-  _globals['_CANCELRUNRESPONSE']._serialized_end=384
-  _globals['_AGENTRUNTIME']._serialized_start=387
-  _globals['_AGENTRUNTIME']._serialized_end=635
+  _globals['_RUNREQUEST']._serialized_start=41
+  _globals['_RUNREQUEST']._serialized_end=178
+  _globals['_RUNEVENT']._serialized_start=181
+  _globals['_RUNEVENT']._serialized_end=317
+  _globals['_CANCELRUNREQUEST']._serialized_start=319
+  _globals['_CANCELRUNREQUEST']._serialized_end=369
+  _globals['_CANCELRUNRESPONSE']._serialized_start=371
+  _globals['_CANCELRUNRESPONSE']._serialized_end=408
+  _globals['_AGENTRUNTIME']._serialized_start=411
+  _globals['_AGENTRUNTIME']._serialized_end=659
 # @@protoc_insertion_point(module_scope)

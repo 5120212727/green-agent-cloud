@@ -278,6 +278,22 @@ func commitEvent(tx *gorm.DB, run model.Run, rec model.RunEvent, retry bool) err
 	if err != nil {
 		return err
 	}
+	// No cross-attempt idempotency contract exists for tools. Even a
+	// completed call may have effects which a fresh Agent would repeat.
+	if status == model.StatusTimeout || status == model.StatusFailed {
+		var exposed bool
+		if err := tx.Raw(`SELECT EXISTS(SELECT FROM run_events WHERE run_id=? AND event_type='tool.called')`, run.ID).Scan(&exposed).Error; err != nil {
+			return err
+		}
+		if exposed {
+			retry = false
+			if rec.EventType == "control.timeout" || rec.EventType == "control.failed" {
+				status = model.StatusFailed
+				rec.EventType = "control.failed"
+				rec.Payload = json.RawMessage(`{"error":"Tool execution requires review before replay","error_code":"EXECUTION_UNCERTAIN","error_type":"execution_uncertain","retryable":false,"source":"worker"}`)
+			}
+		}
+	}
 	if err := tx.Create(&rec).Error; err != nil {
 		return err
 	}

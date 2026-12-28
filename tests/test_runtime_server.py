@@ -340,6 +340,41 @@ class TestAgentRuntimeService:
         finally:
             server.stop(grace=0.1)
 
+    @pytest.mark.parametrize("valid", [True, False])
+    def test_tool_requires_durable_ack(
+        self, channel, service, monkeypatch, valid
+    ):
+        import queue
+        from runtime.server import runner
+
+        calls = []
+        tool = make_tool("echo", lambda args: calls.append(args) or "ok")
+        monkeypatch.setattr(runner, "build_registry", lambda _: {"echo": tool})
+        call = tool_call("c1", "echo", {"text": "hi"})
+        provider = FakeProvider(
+            [reply(FakeMessage(None, [call])), reply(FakeMessage("done"))]
+        )
+        monkeypatch.setattr(service, "_get_provider", lambda _: provider)
+        ack = queue.Queue()
+
+        def requests():
+            yield pb.RunRequest(run_id="tool", prompt="hi")
+            yield pb.RunRequest(run_id="tool")
+            yield pb.RunRequest(run_id="tool", tool_event_id=ack.get(timeout=3))
+
+        stream = pbgrpc.AgentRuntimeStub(channel).ExecuteGuarded(
+            requests(), timeout=5
+        )
+        event = next(e for e in stream if e.event_type == "tool.called")
+        assert not calls
+        ack.put(event.event_id if valid else "wrong")
+        if valid:
+            assert list(stream)[-1].event_type == "run.completed"
+            assert len(calls) == 1
+        else:
+            assert stream.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert not calls
+
     def test_guarded_registration(self, channel, service, monkeypatch):
         import threading
 

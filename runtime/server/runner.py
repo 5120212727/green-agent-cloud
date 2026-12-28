@@ -64,6 +64,7 @@ class _SinkAdapter(EventSink):
         self.stopped = stopped
         self.disconnected = disconnected
         self.reserved_result: AgentEvent | None = None
+        self.tool_gate: threading.Event | None = None
         self.last_sequence = 0
         self.last_event: AgentEvent | None = None
 
@@ -82,6 +83,16 @@ class _SinkAdapter(EventSink):
         self.events.put_nowait(event)
         self.last_sequence = event.sequence
         self.last_event = event
+        if (
+            self.tool_gate is not None
+            and event.event_type == EventType.TOOL_CALLED
+        ):
+            while not self.tool_gate.wait(0.05):
+                if self.stopped():
+                    raise _StreamStopped
+            self.tool_gate.clear()
+            if self.stopped():
+                raise _StreamStopped
 
 
 def _event_to_proto(event: AgentEvent) -> pb.RunEvent:
@@ -122,6 +133,7 @@ def execute(
     stop: Callable[[], bool] | None = None,
     disconnected: Callable[[], bool] | None = None,
     worker_started: threading.Event | None = None,
+    authorize: Callable[[str], None] | None = None,
     on_finished: Callable[[], None] | None = None,
 ) -> Iterator[pb.RunEvent]:
     """Run one task and yield its events as protobuf ``RunEvent`` messages.
@@ -150,6 +162,8 @@ def execute(
         return detached() or (stop is not None and stop())
 
     sink = _SinkAdapter(stopped, detached)
+    if authorize is not None:
+        sink.tool_gate = threading.Event()
     # A synthetic terminal event does not consume a normal queue slot.
     tail: AgentEvent | None = None
 
@@ -216,6 +230,13 @@ def execute(
             if item is not tail and item is not sink.reserved_result:
                 sink.slots.release()
             yield _event_to_proto(item)
+            if (
+                authorize is not None
+                and item.event_type == EventType.TOOL_CALLED
+            ):
+                authorize(item.id)
+                assert sink.tool_gate is not None
+                sink.tool_gate.set()
     finally:
         closed.set()
 

@@ -29,7 +29,7 @@ func (r *delayedRuntime) ExecuteGuarded(stream grpc.BidiStreamingServer[pb.RunRe
 	case <-stream.Context().Done():
 		return stream.Context().Err()
 	}
-	if err := stream.SendHeader(metadata.Pairs("registered", req.RunId)); err != nil {
+	if err := stream.SendHeader(metadata.Pairs("registered", req.RunId, "tool-ack", "v1")); err != nil {
 		return err
 	}
 	_, err = stream.Recv()

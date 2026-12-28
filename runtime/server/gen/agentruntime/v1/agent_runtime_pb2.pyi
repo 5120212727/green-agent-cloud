@@ -5,20 +5,22 @@ from typing import ClassVar as _ClassVar, Optional as _Optional
 DESCRIPTOR: _descriptor.FileDescriptor
 
 class RunRequest(_message.Message):
-    __slots__ = ("run_id", "task_id", "workspace", "prompt", "model", "max_steps")
+    __slots__ = ("run_id", "task_id", "workspace", "prompt", "model", "max_steps", "tool_event_id")
     RUN_ID_FIELD_NUMBER: _ClassVar[int]
     TASK_ID_FIELD_NUMBER: _ClassVar[int]
     WORKSPACE_FIELD_NUMBER: _ClassVar[int]
     PROMPT_FIELD_NUMBER: _ClassVar[int]
     MODEL_FIELD_NUMBER: _ClassVar[int]
     MAX_STEPS_FIELD_NUMBER: _ClassVar[int]
+    TOOL_EVENT_ID_FIELD_NUMBER: _ClassVar[int]
     run_id: str
     task_id: str
     workspace: str
     prompt: str
     model: str
     max_steps: int
-    def __init__(self, run_id: _Optional[str] = ..., task_id: _Optional[str] = ..., workspace: _Optional[str] = ..., prompt: _Optional[str] = ..., model: _Optional[str] = ..., max_steps: _Optional[int] = ...) -> None: ...
+    tool_event_id: str
+    def __init__(self, run_id: _Optional[str] = ..., task_id: _Optional[str] = ..., workspace: _Optional[str] = ..., prompt: _Optional[str] = ..., model: _Optional[str] = ..., max_steps: _Optional[int] = ..., tool_event_id: _Optional[str] = ...) -> None: ...
 
 class RunEvent(_message.Message):
     __slots__ = ("event_id", "run_id", "sequence", "event_type", "step_id", "payload", "created_at")

@@ -63,16 +63,16 @@ func (c *Client) ExecuteRun(ctx context.Context, req *agentruntimev1.RunRequest,
 		}
 		return fmt.Errorf("missing runtime registration")
 	}
+	if ack := headers.Get("tool-ack"); len(ack) != 1 || ack[0] != "v1" {
+		return fmt.Errorf("runtime lacks tool admission support")
+	}
 	if err = admit(); err != nil {
 		return err
 	}
 	if err = stream.Send(&agentruntimev1.RunRequest{RunId: req.RunId}); err != nil {
 		return err
 	}
-	err = stream.CloseSend()
-	if err != nil {
-		return err
-	}
+	defer stream.CloseSend()
 	for {
 		ev, err := stream.Recv()
 		if err != nil {
@@ -80,6 +80,15 @@ func (c *Client) ExecuteRun(ctx context.Context, req *agentruntimev1.RunRequest,
 		}
 		if err := consume(ev); err != nil {
 			return err
+		}
+		if ev.EventType == "tool.called" {
+			// A tool cannot run until the ledger is durable and cancellation rechecked.
+			if err := admit(); err != nil {
+				return err
+			}
+			if err := stream.Send(&agentruntimev1.RunRequest{RunId: req.RunId, ToolEventId: ev.EventId}); err != nil {
+				return err
+			}
 		}
 		switch ev.EventType {
 		case "run.completed", "run.failed", "run.cancelled", "run.timeout":

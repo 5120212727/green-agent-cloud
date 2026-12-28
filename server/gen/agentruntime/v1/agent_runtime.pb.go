@@ -58,7 +58,9 @@ type RunRequest struct {
 	// Model name to use. Empty means the runtime's configured default.
 	Model string `protobuf:"bytes,5,opt,name=model,proto3" json:"model,omitempty"`
 	// Upper bound on agent steps. Zero means the runtime default.
-	MaxSteps      int32 `protobuf:"varint,6,opt,name=max_steps,json=maxSteps,proto3" json:"max_steps,omitempty"`
+	MaxSteps int32 `protobuf:"varint,6,opt,name=max_steps,json=maxSteps,proto3" json:"max_steps,omitempty"`
+	// ExecuteGuarded only: permission to execute this persisted tool.called.
+	ToolEventId   string `protobuf:"bytes,7,opt,name=tool_event_id,json=toolEventId,proto3" json:"tool_event_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -133,6 +135,13 @@ func (x *RunRequest) GetMaxSteps() int32 {
 		return x.MaxSteps
 	}
 	return 0
+}
+
+func (x *RunRequest) GetToolEventId() string {
+	if x != nil {
+		return x.ToolEventId
+	}
+	return ""
 }
 
 // RunEvent is one append-only record from a run's ledger. Field names and
@@ -345,7 +354,7 @@ var File_agent_runtime_proto protoreflect.FileDescriptor
 
 const file_agent_runtime_proto_rawDesc = "" +
 	"\n" +
-	"\x13agent_runtime.proto\x12\x0fagentruntime.v1\"\xa5\x01\n" +
+	"\x13agent_runtime.proto\x12\x0fagentruntime.v1\"\xc9\x01\n" +
 	"\n" +
 	"RunRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x17\n" +
@@ -353,7 +362,8 @@ const file_agent_runtime_proto_rawDesc = "" +
 	"\tworkspace\x18\x03 \x01(\tR\tworkspace\x12\x16\n" +
 	"\x06prompt\x18\x04 \x01(\tR\x06prompt\x12\x14\n" +
 	"\x05model\x18\x05 \x01(\tR\x05model\x12\x1b\n" +
-	"\tmax_steps\x18\x06 \x01(\x05R\bmaxSteps\"\xc9\x01\n" +
+	"\tmax_steps\x18\x06 \x01(\x05R\bmaxSteps\x12\"\n" +
+	"\rtool_event_id\x18\a \x01(\tR\vtoolEventId\"\xc9\x01\n" +
 	"\bRunEvent\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12\x15\n" +
 	"\x06run_id\x18\x02 \x01(\tR\x05runId\x12\x1a\n" +

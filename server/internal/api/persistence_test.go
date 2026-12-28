@@ -1,11 +1,15 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	pb "github.com/5120212727/green-agent-cloud/server/gen/agentruntime/v1"
 	"github.com/5120212727/green-agent-cloud/server/internal/model"
+	"github.com/google/uuid"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPhaseThreeEventPersistence(t *testing.T) {
@@ -55,5 +59,55 @@ func TestPhaseThreeEventPersistence(t *testing.T) {
 				t.Fatal(string(payload))
 			}
 		})
+	}
+}
+
+type toolRuntime struct {
+	fakeRuntime
+	calls int
+}
+
+func (r *toolRuntime) ExecuteRun(ctx context.Context, req *pb.RunRequest, admit func() error, emit func(*pb.RunEvent) error) error {
+	if err := admit(); err != nil {
+		return err
+	}
+	for i, kind := range []string{"run.created", "run.started", "tool.called", "tool.completed", "run.completed"} {
+		if kind == "tool.completed" {
+			r.calls++
+		}
+		if err := emit(&pb.RunEvent{EventId: uuid.NewString(), RunId: req.RunId, Sequence: int64(i + 1), EventType: kind, Payload: []byte(`{}`), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func TestPhaseThreeUncertainToolRecovery(t *testing.T) {
+	s, run := newJob(t)
+	rt := &toolRuntime{}
+	s.rt = rt
+	name := "combo_" + strings.ReplaceAll(run.ID.String(), "-", "")
+	check(t, s.db.Exec("CREATE SEQUENCE "+name).Error)
+	defer s.db.Exec("DROP SEQUENCE " + name)
+	check(t, s.db.Exec(fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ IF nextval('%s')<=6 THEN RAISE EXCEPTION 'combined fault' USING ERRCODE='40001'; END IF; RETURN NEW; END $$`, name, name)).Error)
+	defer s.db.Exec("DROP FUNCTION " + name + "() CASCADE")
+	check(t, s.db.Exec(fmt.Sprintf(`CREATE TRIGGER %s BEFORE INSERT ON run_events FOR EACH ROW WHEN (NEW.run_id='%s' AND NEW.event_type IN ('tool.completed','control.failed')) EXECUTE FUNCTION %s()`, name, run.ID, name)).Error)
+	if s.ProcessRun(t.Context(), run.ID, "old") == nil {
+		t.Fatal("expected fallback failure")
+	}
+	var writes int
+	check(t, s.db.Raw("SELECT last_value FROM "+name).Scan(&writes).Error)
+	if writes != 6 {
+		t.Fatal(writes)
+	}
+	check(t, s.db.Exec(`UPDATE runs SET lease_until=now() WHERE id=?`, run.ID).Error)
+	check(t, s.RecoverExpired(t.Context()))
+	check(t, s.ProcessRun(t.Context(), run.ID, "duplicate"))
+	var history []model.Run
+	check(t, s.db.Where("task_id=?", run.TaskID).Find(&history).Error)
+	var code string
+	check(t, s.db.Raw(`SELECT payload->>'error_code' FROM run_events WHERE run_id=? AND event_type='control.failed'`, run.ID).Scan(&code).Error)
+	if len(history) != 1 || history[0].Status != model.StatusFailed || code != "EXECUTION_UNCERTAIN" || rt.calls != 1 {
+		t.Fatal(history, code, rt.calls)
 	}
 }

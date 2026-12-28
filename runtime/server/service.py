@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Iterator
 
 import grpc
@@ -28,6 +29,42 @@ from runtime.server.gen.agentruntime.v1 import agent_runtime_pb2_grpc as pbgrpc
 from runtime.server.runner import execute
 
 log = logging.getLogger("runtime.server.service")
+
+
+HANDSHAKE_TIMEOUT = 8.0
+
+
+def _receive(
+    requests: Iterator[pb.RunRequest],
+    context: grpc.ServicerContext,
+    cancelled: threading.Event | None = None,
+) -> pb.RunRequest:
+    """A sync gRPC iterator has no timed read. Aborting the RPC unblocks its reader."""
+    ready = threading.Event()
+    message = None
+
+    def read() -> None:
+        nonlocal message
+        try:
+            message = next(requests, None)
+        except grpc.RpcError:
+            pass
+        finally:
+            ready.set()
+
+    deadline = time.monotonic() + HANDSHAKE_TIMEOUT
+    threading.Thread(target=read, daemon=True, name="guarded-recv").start()
+    while not ready.wait(0.05):
+        if not context.is_active() or (cancelled and cancelled.is_set()):
+            context.abort(grpc.StatusCode.CANCELLED, "admission cancelled")
+        if time.monotonic() >= deadline:
+            context.abort(
+                grpc.StatusCode.DEADLINE_EXCEEDED, "admission timeout"
+            )
+    if message is None:
+        context.abort(grpc.StatusCode.CANCELLED, "missing confirmation")
+        raise RuntimeError("missing confirmation")
+    return message
 
 
 class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
@@ -105,10 +142,7 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
             )
             return
         try:
-            request = next(request_iterator, None)
-            if request is None:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "missing run")
-                return
+            request = _receive(request_iterator, context)
             yield from self._execute_run(request, context, request_iterator)
         finally:
             self._stream_slots.release()
@@ -137,11 +171,12 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
             return
         try:
             if confirmations is not None:
-                context.send_initial_metadata((("registered", run_id),))
-                confirmation = next(confirmations, None)
+                context.send_initial_metadata(
+                    (("registered", run_id), ("tool-ack", "v1"))
+                )
+                confirmation = _receive(confirmations, context, cancel_event)
                 if (
-                    confirmation is None
-                    or confirmation.run_id != run_id
+                    confirmation.run_id != run_id
                     or cancel_event.is_set()
                     or not context.is_active()
                 ):
@@ -153,7 +188,17 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
 
             registry = build_registry(request.workspace or ".")
 
+            def authorize(event_id: str) -> None:
+                assert confirmations is not None
+                ack = _receive(confirmations, context, cancel_event)
+                if ack.run_id != run_id or ack.tool_event_id != event_id:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "wrong tool confirmation",
+                    )
+
             events: Iterator[pb.RunEvent] = execute(
+                authorize=authorize if confirmations is not None else None,
                 run_id=run_id,
                 task_id=request.task_id,
                 workspace=request.workspace or ".",

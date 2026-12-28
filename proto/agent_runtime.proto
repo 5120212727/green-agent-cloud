@@ -66,6 +66,9 @@ message RunRequest {
 
   // Upper bound on agent steps. Zero means the runtime default.
   int32 max_steps = 6;
+
+  // ExecuteGuarded only: permission to execute this persisted tool.called.
+  string tool_event_id = 7;
 }
 
 // RunEvent is one append-only record from a run's ledger. Field names and

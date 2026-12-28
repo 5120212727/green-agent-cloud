@@ -121,6 +121,8 @@ def execute(
     auto_approve: bool = False,
     stop: Callable[[], bool] | None = None,
     disconnected: Callable[[], bool] | None = None,
+    worker_started: threading.Event | None = None,
+    on_finished: Callable[[], None] | None = None,
 ) -> Iterator[pb.RunEvent]:
     """Run one task and yield its events as protobuf ``RunEvent`` messages.
 
@@ -190,15 +192,25 @@ def execute(
         finally:
             if tail is not None:
                 sink.events.put_nowait(tail)
-            sink.events.put_nowait(None)
+            try:
+                if on_finished is not None:
+                    on_finished()
+            finally:
+                sink.events.put_nowait(None)
 
     worker = threading.Thread(
         target=run, name=f"agent-run-{run_id}", daemon=True
     )
     worker.start()
+    if worker_started is not None:
+        worker_started.set()
     try:
-        while True:
-            item = sink.events.get()
+        while not detached():
+            try:
+                item = sink.events.get(timeout=0.1)
+            except queue.Empty:
+                # Release the RPC handler even if a tool is still blocked.
+                continue
             if item is None:
                 return
             if item is not tail and item is not sink.reserved_result:

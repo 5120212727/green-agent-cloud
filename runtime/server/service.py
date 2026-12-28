@@ -83,6 +83,7 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
             )
             return
 
+        worker_started = threading.Event()
         try:
             cancel_event = self._register(run_id)
         except OverflowError as error:
@@ -110,10 +111,15 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
                 auto_approve=self._auto_approve,
                 stop=cancel_event.is_set,
                 disconnected=lambda: not context.is_active(),
+                worker_started=worker_started,
+                on_finished=lambda: self._unregister(run_id),
             )
             yield from events
         finally:
-            self._unregister(run_id)
+            # After startup only the producer owns the slot, even if this
+            # stream is closed before the current model/tool call returns.
+            if not worker_started.is_set():
+                self._unregister(run_id)
 
     def CancelRun(
         self, request: pb.CancelRunRequest, context: grpc.ServicerContext

@@ -304,16 +304,17 @@ class TestAgentRuntimeService:
     """End-to-end: a real in-process gRPC server + generated stub."""
 
     @pytest.fixture()
-    def channel(self):
+    def service(self):
+        from runtime.server.service import AgentRuntimeService
+
+        return AgentRuntimeService(max_runs=2)
+
+    @pytest.fixture()
+    def channel(self, service):
         from concurrent import futures
 
         server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
-        # import here to avoid a top-level dependency on the servicer
-        from runtime.server.service import AgentRuntimeService
-
-        pbgrpc.add_AgentRuntimeServicer_to_server(
-            AgentRuntimeService(max_runs=2), server
-        )
+        pbgrpc.add_AgentRuntimeServicer_to_server(service, server)
         port = server.add_insecure_port("localhost:0")
         server.start()
         try:
@@ -483,6 +484,111 @@ class TestAgentRuntimeService:
             kinds = [event.event_type for event in stream]
             assert kinds[-1] == "run.cancelled"
             assert "tool.called" not in kinds
+
+    def test_disconnect_keeps_slot_until_tool_returns(
+        self, channel, service, monkeypatch
+    ):
+        import threading
+
+        entered, release = threading.Event(), threading.Event()
+        detached, finished = threading.Event(), threading.Event()
+        service._max_runs = 1
+        unregister = service._unregister
+        releases = []
+
+        def finish(run_id):
+            unregister(run_id)
+            releases.append(run_id)
+            finished.set()
+
+        def stream(**kwargs):
+            try:
+                yield from execute(**kwargs)
+            finally:
+                detached.set()
+
+        def block(args):
+            entered.set()
+            assert release.wait(8)
+            return "done"
+
+        call = tool_call("c1", "block", {})
+        provider = FakeProvider(
+            [reply(FakeMessage(None, [call])), reply(FakeMessage("done"))]
+        )
+        monkeypatch.setattr(service, "_get_provider", lambda model: provider)
+        monkeypatch.setattr(service, "_unregister", finish)
+        monkeypatch.setattr("runtime.server.service.execute", stream)
+        monkeypatch.setattr(
+            "runtime.server.runner.build_registry",
+            lambda path: {"block": make_tool("block", block)},
+        )
+        stub = pbgrpc.AgentRuntimeStub(channel)
+        first = stub.ExecuteRun(pb.RunRequest(run_id="old"), timeout=10)
+        try:
+            assert entered.wait(2)
+            assert first.cancel()
+            assert detached.wait(2)
+            for run_id, code in [
+                ("new", grpc.StatusCode.RESOURCE_EXHAUSTED),
+                ("old", grpc.StatusCode.ALREADY_EXISTS),
+            ]:
+                with pytest.raises(grpc.RpcError) as failure:
+                    list(
+                        stub.ExecuteRun(pb.RunRequest(run_id=run_id), timeout=2)
+                    )
+                assert failure.value.code() == code
+            assert not releases
+        finally:
+            release.set()
+        assert finished.wait(2)
+        events = list(stub.ExecuteRun(pb.RunRequest(run_id="new"), timeout=2))
+        assert events[-1].event_type == "run.completed"
+        assert releases == ["old", "new"]
+
+    @pytest.mark.parametrize(
+        "mode", ["init", "start", "failure", "cancel", "success"]
+    )
+    def test_slot_released_once(self, service, monkeypatch, mode):
+        import threading
+        from unittest.mock import Mock
+
+        context = Mock()
+        context.is_active.return_value = True
+        unregister = Mock(wraps=service._unregister)
+        monkeypatch.setattr(service, "_unregister", unregister)
+
+        def provider(model):
+            if mode == "init":
+                raise RuntimeError("init")
+            if mode == "cancel":
+                assert service.CancelRun(
+                    pb.CancelRunRequest(run_id="slot"), context
+                ).accepted
+            return FakeProvider(
+                [] if mode == "failure" else [reply(FakeMessage("done"))]
+            )
+
+        monkeypatch.setattr(service, "_get_provider", provider)
+        if mode == "start":
+            monkeypatch.setattr(
+                threading.Thread,
+                "start",
+                Mock(side_effect=RuntimeError("start")),
+            )
+        events = service.ExecuteRun(pb.RunRequest(run_id="slot"), context)
+        if mode in ("init", "start"):
+            with pytest.raises(RuntimeError, match=mode):
+                list(events)
+        else:
+            expected = {
+                "failure": "run.failed",
+                "cancel": "run.cancelled",
+                "success": "run.completed",
+            }
+            assert list(events)[-1].event_type == expected[mode]
+        unregister.assert_called_once_with("slot")
+        assert not service._cancels
 
     def test_cancel_unknown_run_is_accepted_false(self, channel) -> None:
         stub = pbgrpc.AgentRuntimeStub(channel)

@@ -74,10 +74,12 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
         self,
         *,
         auto_approve: bool = False,
+        multi_agent: bool = False,
         max_runs: int = 8,
         max_streams: int = 8,
     ) -> None:
         self._auto_approve = auto_approve
+        self._multi_agent = multi_agent
         self._max_runs = max_runs
         self._stream_slots = threading.BoundedSemaphore(max_streams)
         self._provider: Provider | None = None
@@ -214,6 +216,7 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
                 provider=provider,
                 registry=registry,
                 auto_approve=self._auto_approve,
+                multi_agent=self._multi_agent,
                 stop=cancel_event.is_set,
                 disconnected=lambda: not context.is_active(),
                 worker_started=worker_started,

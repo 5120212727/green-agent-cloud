@@ -38,6 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     agent_runtime_pb2_grpc.add_AgentRuntimeServicer_to_server(  # type: ignore[no-untyped-call]
         AgentRuntimeService(
             auto_approve=cfg.auto_approve,
+            multi_agent=cfg.multi_agent,
             max_runs=cfg.max_runs,
             max_streams=cfg.max_streams,
         ),

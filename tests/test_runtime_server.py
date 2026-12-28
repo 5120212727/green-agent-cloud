@@ -419,6 +419,72 @@ class TestAgentRuntimeService:
             assert stream.code() == grpc.StatusCode.INVALID_ARGUMENT
             assert not calls
 
+    def test_multi_agent_guarded_run_requires_tool_confirmation(
+        self, channel, service, monkeypatch
+    ):
+        import queue
+
+        from runtime.server import runner
+
+        service._multi_agent = True
+        calls = []
+        tool = make_tool("echo", lambda args: calls.append(args) or "ok")
+        monkeypatch.setattr(runner, "build_registry", lambda _: {"echo": tool})
+        plan = json.dumps(
+            {
+                "goal": "use echo",
+                "steps": [{"id": "edit", "title": "use echo", "type": "edit"}],
+            }
+        )
+        provider = FakeProvider(
+            [
+                reply(FakeMessage(plan)),
+                reply(
+                    FakeMessage(None, [tool_call("c1", "echo", {"text": "hi"})])
+                ),
+                reply(FakeMessage("tool step finished")),
+                reply(
+                    FakeMessage(
+                        json.dumps(
+                            {
+                                "status": "approved",
+                                "summary": "tool result verified",
+                                "findings": [],
+                            }
+                        )
+                    )
+                ),
+            ]
+        )
+        monkeypatch.setattr(service, "_get_provider", lambda _: provider)
+        acknowledgements = queue.Queue()
+
+        def requests():
+            yield pb.RunRequest(
+                run_id="multi-guarded", prompt="use echo", workspace="."
+            )
+            yield pb.RunRequest(run_id="multi-guarded")
+            yield pb.RunRequest(
+                run_id="multi-guarded",
+                tool_event_id=acknowledgements.get(timeout=3),
+            )
+
+        stream = pbgrpc.AgentRuntimeStub(channel).ExecuteGuarded(
+            requests(), timeout=5
+        )
+        events = []
+        for event in stream:
+            events.append(event)
+            if event.event_type == "tool.called":
+                assert not calls
+                acknowledgements.put(event.event_id)
+        assert [event.event_type for event in events][-1] == "run.completed"
+        assert any(event.event_type == "plan.created" for event in events)
+        assert calls == [{"text": "hi"}]
+        assert [event.sequence for event in events] == list(
+            range(events[0].sequence, events[0].sequence + len(events))
+        )
+
     @pytest.mark.parametrize("cancel", [True, False])
     def test_stalled_confirmation_releases_capacity(
         self, channel, service, monkeypatch, cancel

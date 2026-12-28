@@ -26,14 +26,19 @@ import logging
 import queue
 import threading
 from collections.abc import Callable, Iterator
+from typing import Any
 
-from agent.agent import AgentError, run_agent
+from agent.agent import AgentError, message_text, run_agent
 from agent.llm import Provider, create_provider
 from agent.permissions import Decision, Permissions
 from agent.tools import Environment, Tool, load_tools
 from agent.workspace import Workspace
 from runtime.agent_core.domain import AgentEvent, EventType
+from runtime.agent_core.ledger import EventLedger
 from runtime.agent_core.sink import EventSink
+from runtime.executor import StepResult, execute_workflow
+from runtime.planner import Plan, PlanStep, parse_plan
+from runtime.reviewer import Review, ReviewStatus, parse_review
 from runtime.server.gen.agentruntime.v1 import agent_runtime_pb2 as pb
 
 log = logging.getLogger("runtime.server.runner")
@@ -149,6 +154,7 @@ def execute(
     worker_started: threading.Event | None = None,
     authorize: Callable[[str], None] | None = None,
     on_finished: Callable[[], None] | None = None,
+    multi_agent: bool = False,
 ) -> Iterator[pb.RunEvent]:
     """Run one task and yield its events as protobuf ``RunEvent`` messages.
 
@@ -184,16 +190,28 @@ def execute(
     def run() -> None:
         nonlocal tail
         try:
-            run_agent(
-                prompt,
-                provider=provider,
-                registry=registry,
-                permissions=permissions,
-                max_steps=max_steps or 30,
-                run_id=run_id,
-                sink=sink,
-                stop=stopped,
-            )
+            if multi_agent:
+                _run_multi_agent(
+                    prompt,
+                    provider,
+                    registry,
+                    permissions,
+                    run_id,
+                    sink,
+                    stopped,
+                    max_steps or 30,
+                )
+            else:
+                run_agent(
+                    prompt,
+                    provider=provider,
+                    registry=registry,
+                    permissions=permissions,
+                    max_steps=max_steps or 30,
+                    run_id=run_id,
+                    sink=sink,
+                    stop=stopped,
+                )
         except _StreamStopped:
             tail = AgentEvent(
                 run_id=run_id,
@@ -206,13 +224,20 @@ def execute(
                 EventType.RUN_FAILED,
                 EventType.RUN_CANCELLED,
             }:
+                event_type = (
+                    EventType.RUN_CANCELLED
+                    if stopped()
+                    else EventType.RUN_FAILED
+                )
                 tail = AgentEvent(
                     run_id=run_id,
                     sequence=sink.last_sequence + 1,
-                    event_type=EventType.RUN_FAILED,
-                    payload={
-                        "error": "Runtime execution failed",
-                    },
+                    event_type=event_type,
+                    payload=(
+                        {}
+                        if event_type == EventType.RUN_CANCELLED
+                        else {"error": "Runtime execution failed"}
+                    ),
                 )
             if not isinstance(error, AgentError):
                 failed = tail or sink.last_event
@@ -257,6 +282,202 @@ def execute(
                 sink.tool_gate.set()
     finally:
         closed.set()
+
+
+class _WorkflowSink(EventSink):
+    """Forward step events into the run ledger with one run-wide sequence."""
+
+    _terminal = {
+        EventType.RUN_CREATED,
+        EventType.RUN_STARTED,
+        EventType.RUN_COMPLETED,
+        EventType.RUN_FAILED,
+        EventType.RUN_CANCELLED,
+        EventType.STEP_STARTED,
+        EventType.STEP_COMPLETED,
+        EventType.CHECKPOINT_CREATED,
+    }
+
+    def __init__(self, ledger: EventLedger, step_id: str) -> None:
+        self.ledger = ledger
+        self.step_id = step_id
+
+    def emit(self, event: AgentEvent) -> None:
+        if event.event_type in self._terminal:
+            return
+        self.ledger.emit(
+            event.event_type,
+            event.payload,
+            step_id=self.step_id,
+        )
+
+
+def _response_text(
+    provider: Provider, prompt: str, stop: Callable[[], bool]
+) -> str:
+    if stop():
+        raise _StreamStopped
+    messages = [
+        {"role": "system", "content": "Return only the requested JSON object."},
+        {"role": "user", "content": prompt},
+    ]
+    if isinstance(provider, Provider):
+        response = provider.respond(messages, tools=[], stop=stop)
+    else:
+        response = provider.respond(messages, tools=[])
+    if stop():
+        raise _StreamStopped
+    choices = (
+        response.get("choices", [])
+        if isinstance(response, dict)
+        else getattr(response, "choices", [])
+    ) or []
+    first = choices[0] if choices else None
+    message = (
+        first.get("message")
+        if isinstance(first, dict)
+        else getattr(first, "message", None)
+    )
+    text = message_text(message) if message is not None else ""
+    if not text.strip():
+        raise ValueError("agent returned an empty structured response")
+    return text
+
+
+def _run_multi_agent(
+    prompt: str,
+    provider: Provider,
+    registry: dict[str, Tool],
+    permissions: Permissions,
+    run_id: str,
+    sink: _SinkAdapter,
+    stopped: Callable[[], bool],
+    max_steps: int,
+) -> None:
+    """Run Planner, dependency-ordered Executor steps, and Reviewer."""
+    ledger = EventLedger(run_id, sinks=[sink])
+    ledger.emit(EventType.RUN_CREATED, {"run_id": run_id})
+    ledger.emit(EventType.RUN_STARTED, {"task": prompt})
+    plan = parse_plan(
+        _response_text(
+            provider,
+            "Create a concise implementation plan for this task. Return JSON "
+            "with goal and steps. Each step has id, title, type (analysis, "
+            "edit, or check), and depends_on (step IDs). Keep it to at most "
+            f"30 steps. Task:\n{prompt}",
+            stopped,
+        )
+    )
+    ledger.emit(EventType.PLAN_CREATED, {"plan": plan.to_dict()})
+
+    def execute_step(
+        step: PlanStep, inputs: dict[str, Any], attempt: int
+    ) -> str:
+        if stopped():
+            raise _StreamStopped
+        ledger.emit(
+            EventType.STEP_STARTED,
+            {
+                "title": step.title,
+                "type": step.type.value,
+                "depends_on": list(step.depends_on),
+                "attempt": attempt,
+                "inputs": inputs,
+            },
+            step_id=step.id,
+        )
+        task = (
+            f"Overall task: {prompt}\nPlan goal: {plan.goal}\n"
+            f"Execute step {step.id}: {step.title}\n"
+            f"Step type: {step.type.value}\n"
+            "Completed dependency outputs (JSON): "
+            f"{json.dumps(inputs, ensure_ascii=False, default=str)}\n"
+            "Do only the work for this step. Report concrete results."
+        )
+        try:
+            result = run_agent(
+                task,
+                provider=provider,
+                registry=registry,
+                permissions=permissions,
+                max_steps=max_steps,
+                run_id=run_id,
+                sink=_WorkflowSink(ledger, step.id),
+                stop=stopped,
+            )
+        except BaseException:
+            if stopped():
+                raise _StreamStopped from None
+            ledger.emit(
+                EventType.STEP_FAILED,
+                {"title": step.title, "error": "Step execution failed"},
+                step_id=step.id,
+            )
+            raise
+        ledger.emit(
+            EventType.STEP_COMPLETED,
+            {"title": step.title, "attempt": attempt, "output": result.text},
+            step_id=step.id,
+        )
+        ledger.checkpoint(step.id, {"attempt": attempt})
+        return result.text
+
+    def review(
+        plan: Plan, results: tuple[StepResult, ...], round_number: int
+    ) -> Review:
+        report = [
+            {
+                "id": result.step.id,
+                "title": result.step.title,
+                "output": result.output,
+            }
+            for result in results
+        ]
+        decision = parse_review(
+            _response_text(
+                provider,
+                "Review whether the task is complete, changes are focused, and "
+                "checks were actually run. Return JSON with status (approved, "
+                "needs_revision, or failed), summary, and findings. For "
+                "needs_revision, findings must contain step IDs to rerun. "
+                f"Task: {prompt}\n"
+                f"Plan: {json.dumps(plan.to_dict(), ensure_ascii=False)}\n"
+                "Step results: "
+                f"{json.dumps(report, ensure_ascii=False, default=str)}",
+                stopped,
+            )
+        )
+        ledger.emit(
+            EventType.REVIEW_COMPLETED,
+            {**decision.to_dict(), "round": round_number},
+        )
+        return decision
+
+    outcome = execute_workflow(plan, execute_step, review)
+    final_payload = {
+        "text": outcome.review.summary,
+        "review": outcome.review.to_dict(),
+        "plan": plan.to_dict(),
+        "steps": [
+            {
+                "id": item.step.id,
+                "output": item.output,
+                "attempts": item.attempts,
+            }
+            for item in outcome.steps
+        ],
+        "review_rounds": outcome.review_rounds,
+    }
+    if outcome.review.status == ReviewStatus.FAILED:
+        ledger.emit(
+            EventType.RUN_FAILED,
+            {
+                "error": "Reviewer rejected the task result",
+                "error_code": "REVIEW_FAILED",
+            },
+        )
+    else:
+        ledger.emit(EventType.RUN_COMPLETED, final_payload)
 
 
 def build_provider(model: str | None = None) -> Provider:

@@ -18,6 +18,7 @@ class ServerConfig:
 
     listen_addr: str = "localhost:50051"
     auto_approve: bool = False
+    multi_agent: bool = False
     max_workers: int = 16
     max_runs: int = 8
     max_streams: int = 8
@@ -40,6 +41,9 @@ def load() -> ServerConfig:
         listen_addr=_getenv("RUNTIME_LISTEN_ADDR", "localhost:50051"),
         auto_approve=(
             _getenv("RUNTIME_AUTO_APPROVE", "") in {"1", "true", "yes"}
+        ),
+        multi_agent=(
+            _getenv("RUNTIME_MULTI_AGENT", "") in {"1", "true", "yes"}
         ),
         max_workers=workers,
         max_streams=_getint("RUNTIME_MAX_STREAMS", min(8, workers - 1)),

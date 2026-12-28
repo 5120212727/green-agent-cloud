@@ -48,6 +48,7 @@ Environment variables (see `runtime/server/config.py`):
 |------------------------|------------------|----------------------------------|
 | `RUNTIME_LISTEN_ADDR`  | `localhost:50051`| gRPC listen address              |
 | `RUNTIME_AUTO_APPROVE` | unset            | `1`/`true`/`yes` auto-approves   |
+| `RUNTIME_MULTI_AGENT` | unset | `1`/`true`/`yes` enables Planner, dependency-ordered Executor steps, and Reviewer |
 | `RUNTIME_MAX_WORKERS`  | `16`             | gRPC thread pool size |
 | `RUNTIME_MAX_RUNS` | `min(8, workers - 1)` | concurrent Agent executions, including those still running after disconnect |
 | `RUNTIME_MAX_STREAMS` | `min(8, workers - 1)` | concurrent ExecuteRun streams, including those draining buffered events |
@@ -72,3 +73,15 @@ python runtime/server/gen/generate.py
 
 The generated files are committed, so neither the Runtime nor its tests need a
 protoc toolchain at import time.
+
+## Phase 4 multi-agent runs
+
+Set `RUNTIME_MULTI_AGENT=1` to enable the structured Planner, Executor, and
+Reviewer workflow. The Runtime asks the model for a JSON plan, validates its
+step dependency graph, executes steps in dependency order, and asks the
+Reviewer to approve or request targeted step reruns (up to two review rounds).
+The event stream includes `plan.created`, step start/completion/failure,
+`checkpoint.created`, `review.completed`, and the final review report in
+`run.completed`. Tool execution continues through the existing authorization
+gate. The setting is off by default for staged rollout; unset it to retain the
+single-agent execution loop.

@@ -40,6 +40,11 @@ class AgentRuntimeStub:
                 request_serializer=agent__runtime__pb2.RunRequest.SerializeToString,
                 response_deserializer=agent__runtime__pb2.RunEvent.FromString,
                 _registered_method=True)
+        self.ExecuteGuarded = channel.stream_stream(
+                '/agentruntime.v1.AgentRuntime/ExecuteGuarded',
+                request_serializer=agent__runtime__pb2.RunRequest.SerializeToString,
+                response_deserializer=agent__runtime__pb2.RunEvent.FromString,
+                _registered_method=True)
         self.CancelRun = channel.unary_unary(
                 '/agentruntime.v1.AgentRuntime/CancelRun',
                 request_serializer=agent__runtime__pb2.CancelRunRequest.SerializeToString,
@@ -61,6 +66,15 @@ class AgentRuntimeServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ExecuteGuarded(self, request_iterator, context):
+        """Worker sends the full request, waits for initial metadata
+        registered=<run_id>, then confirms with a second request containing
+        only run_id after checking cancellation and lease ownership.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def CancelRun(self, request, context):
         """CancelRun requests cancellation of an in-flight run. It returns
         immediately; the actual cancellation is observed as a run.cancelled
@@ -76,6 +90,11 @@ def add_AgentRuntimeServicer_to_server(servicer, server):
     rpc_method_handlers = {
             'ExecuteRun': grpc.unary_stream_rpc_method_handler(
                     servicer.ExecuteRun,
+                    request_deserializer=agent__runtime__pb2.RunRequest.FromString,
+                    response_serializer=agent__runtime__pb2.RunEvent.SerializeToString,
+            ),
+            'ExecuteGuarded': grpc.stream_stream_rpc_method_handler(
+                    servicer.ExecuteGuarded,
                     request_deserializer=agent__runtime__pb2.RunRequest.FromString,
                     response_serializer=agent__runtime__pb2.RunEvent.SerializeToString,
             ),
@@ -111,6 +130,33 @@ class AgentRuntime:
             request,
             target,
             '/agentruntime.v1.AgentRuntime/ExecuteRun',
+            agent__runtime__pb2.RunRequest.SerializeToString,
+            agent__runtime__pb2.RunEvent.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ExecuteGuarded(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_stream(
+            request_iterator,
+            target,
+            '/agentruntime.v1.AgentRuntime/ExecuteGuarded',
             agent__runtime__pb2.RunRequest.SerializeToString,
             agent__runtime__pb2.RunEvent.FromString,
             options,

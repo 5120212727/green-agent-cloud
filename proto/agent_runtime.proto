@@ -33,6 +33,11 @@ service AgentRuntime {
   // itself failed before or while producing the run.
   rpc ExecuteRun(RunRequest) returns (stream RunEvent);
 
+  // Worker sends the full request, waits for initial metadata
+  // registered=<run_id>, then confirms with a second request containing
+  // only run_id after checking cancellation and lease ownership.
+  rpc ExecuteGuarded(stream RunRequest) returns (stream RunEvent);
+
   // CancelRun requests cancellation of an in-flight run. It returns
   // immediately; the actual cancellation is observed as a run.cancelled
   // event on the ExecuteRun stream. Cancelling an unknown or already

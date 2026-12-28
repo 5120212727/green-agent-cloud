@@ -1,6 +1,6 @@
 // Package runtime is the control plane's client to the Python Agent Runtime.
 //
-// It wraps the generated gRPC stub and turns the server-streaming ExecuteRun
+// It wraps the generated gRPC stub and turns the guarded execution stream
 // into a callback, so the HTTP layer can
 // consume events and persist them without knowing about gRPC details.
 package runtime
@@ -43,10 +43,33 @@ func (c *Client) Close() error {
 
 // ExecuteRun reads synchronously in the run goroutine. Propagate both Recv
 // errors and storage failures, cancelling the RPC if the consumer exits.
-func (c *Client) ExecuteRun(ctx context.Context, req *agentruntimev1.RunRequest, consume func(*agentruntimev1.RunEvent) error) error {
+func (c *Client) ExecuteRun(ctx context.Context, req *agentruntimev1.RunRequest, admit func() error, consume func(*agentruntimev1.RunEvent) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stream, err := c.client.ExecuteRun(ctx, req)
+	stream, err := c.client.ExecuteGuarded(ctx)
+	if err != nil {
+		return err
+	}
+	if err = stream.Send(req); err != nil {
+		return err
+	}
+	headers, err := stream.Header()
+	if err != nil {
+		return err
+	}
+	if ids := headers.Get("registered"); len(ids) != 1 || ids[0] != req.RunId {
+		if _, err := stream.Recv(); err != nil {
+			return err
+		}
+		return fmt.Errorf("missing runtime registration")
+	}
+	if err = admit(); err != nil {
+		return err
+	}
+	if err = stream.Send(&agentruntimev1.RunRequest{RunId: req.RunId}); err != nil {
+		return err
+	}
+	err = stream.CloseSend()
 	if err != nil {
 		return err
 	}

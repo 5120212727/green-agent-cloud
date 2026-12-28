@@ -51,33 +51,27 @@ func prepareWorkspace(path string) error {
 func (s *Server) startRun(ctx context.Context, run model.Run) error {
 	err := prepareWorkspace(run.Workspace)
 	if err == nil {
-		if err := s.renew(ctx, run); err != nil {
-			return err
-		}
-		var requested bool
-		if err := s.db.WithContext(ctx).Raw("SELECT r.cancel_requested OR t.cancel_requested FROM runs r JOIN tasks t ON t.id=r.task_id WHERE r.id=?", run.ID).Scan(&requested).Error; err != nil {
-			return err
-		}
-		if requested {
-			return s.record(ctx, run.WorkerID, interrupted(run.ID, "control.cancelled"), false)
+		admit := func() error {
+			var requested bool
+			if err := s.renew(ctx, run); err != nil {
+				return err
+			}
+			if err := s.db.WithContext(ctx).Raw(`SELECT cancel_requested FROM tasks WHERE id=?`, run.TaskID).Scan(&requested).Error; err != nil {
+				return err
+			}
+			if requested {
+				return context.Canceled
+			}
+			return nil
 		}
 		req := &pb.RunRequest{RunId: run.ID.String(), TaskId: run.TaskID.String(), Workspace: run.Workspace, Prompt: run.Prompt, Model: run.Model, MaxSteps: int32(run.MaxSteps)}
-		err = s.rt.ExecuteRun(ctx, req, func(ev *pb.RunEvent) error {
+		err = s.rt.ExecuteRun(ctx, req, admit, func(ev *pb.RunEvent) error {
 			rec, err := decodeEvent(run.ID, ev)
 			if err != nil {
 				return err
 			}
 			if err := s.record(ctx, run.WorkerID, rec, retryEvent(rec)); err != nil {
 				return err
-			}
-			if rec.EventType == "run.created" || rec.EventType == "run.started" {
-				if err := s.db.WithContext(ctx).Raw("SELECT r.cancel_requested OR t.cancel_requested FROM runs r JOIN tasks t ON t.id=r.task_id WHERE r.id=?", run.ID).Scan(&requested).Error; err != nil {
-					return err
-				}
-				if requested {
-					_, err := s.rt.CancelRun(ctx, run.ID.String(), "cancelled before start")
-					return err
-				}
 			}
 			return nil
 		})

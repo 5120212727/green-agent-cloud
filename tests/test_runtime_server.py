@@ -340,6 +340,39 @@ class TestAgentRuntimeService:
         finally:
             server.stop(grace=0.1)
 
+    def test_guarded_registration(self, channel, service, monkeypatch):
+        import threading
+
+        called = []
+
+        def provider(model):
+            called.append(model)
+            return FakeProvider([reply(FakeMessage("done"))])
+
+        monkeypatch.setattr(service, "_get_provider", provider)
+        stub = pbgrpc.AgentRuntimeStub(channel)
+        allow = threading.Event()
+
+        def requests():
+            yield pb.RunRequest(run_id="guarded", prompt="hi")
+            assert allow.wait(4)
+            yield pb.RunRequest(run_id="guarded")
+
+        stream = stub.ExecuteGuarded(requests(), timeout=5)
+        assert dict(stream.initial_metadata())["registered"] == "guarded"
+        assert not called
+        assert stub.CancelRun(
+            pb.CancelRunRequest(run_id="guarded"), timeout=1
+        ).accepted
+        allow.set()
+        with pytest.raises(grpc.RpcError) as exc:
+            list(stream)
+        assert exc.value.code() == grpc.StatusCode.CANCELLED
+        assert not called
+        events = list(stub.ExecuteGuarded(requests(), timeout=5))
+        assert events[-1].event_type == "run.completed"
+        assert len(called) == 1
+
     def test_execute_run_streams_events(self, channel, monkeypatch) -> None:
         from runtime.server.service import AgentRuntimeService
 

@@ -14,7 +14,7 @@ import (
 )
 
 type Runtime interface {
-	ExecuteRun(context.Context, *agentruntimev1.RunRequest, func(*agentruntimev1.RunEvent) error) error
+	ExecuteRun(context.Context, *agentruntimev1.RunRequest, func() error, func(*agentruntimev1.RunEvent) error) error
 	CancelRun(context.Context, string, string) (bool, error)
 }
 

@@ -7,8 +7,8 @@ the wire format; both sides generate their stubs from `agent_runtime.proto`.
 ## Shape of the boundary
 
 ```text
-Go API (control plane)
-   │  gRPC: AgentRuntime.ExecuteRun(CancelRunRequest) -> stream RunEvent
+Go Worker
+   │  gRPC: AgentRuntime.ExecuteGuarded(stream RunRequest) -> stream RunEvent
    ▼
 Python Agent Runtime
    │  streams AgentEvent records
@@ -18,6 +18,14 @@ RunEvent (event_id, run_id, sequence, event_type, step_id, payload, created_at)
 
 The control plane is the gRPC **client**; the Python Runtime is the gRPC
 **server** exposing the `AgentRuntime` service.
+
+The Worker sends a RunRequest and waits for `registered=<run_id>` in
+initial metadata. Only after renewing the lease and checking the task cancellation
+flag does it send a second RunRequest containing just the same run ID and close
+its send side. The Runtime registers cancellation before sending metadata and
+starts no Agent without confirmation. Deploy the new Runtime before upgrading
+Workers; `ExecuteRun` remains available for direct clients only. The API and
+Worker must address the same Runtime instance for cancellation of active runs.
 
 ## Messages
 

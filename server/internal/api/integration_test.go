@@ -20,7 +20,10 @@ import (
 
 type fakeRuntime struct{}
 
-func (fakeRuntime) ExecuteRun(_ context.Context, req *pb.RunRequest, emit func(*pb.RunEvent) error) error {
+func (fakeRuntime) ExecuteRun(_ context.Context, req *pb.RunRequest, admit func() error, emit func(*pb.RunEvent) error) error {
+	if err := admit(); err != nil {
+		return err
+	}
 	for seq, kind := range []string{"run.created", "run.started", "step.started", "run.completed"} {
 		ev := &pb.RunEvent{EventId: uuid.NewString(), RunId: req.RunId, Sequence: int64(seq + 1), EventType: kind, Payload: []byte(`{}`), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 		if kind == "step.started" {

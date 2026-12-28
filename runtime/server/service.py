@@ -1,9 +1,10 @@
 """gRPC AgentRuntime servicer: the remote control surface of the Runtime.
 
-Implements the two RPCs from ``proto/agent_runtime.proto``:
+Implements the RPCs from ``proto/agent_runtime.proto``:
 
 - ``ExecuteRun`` streams a run's events back to the caller until the run
   reaches a terminal state, then closes with OK.
+- ``ExecuteGuarded`` registers first and waits for Worker admission.
 - ``CancelRun`` sets a per-run cancellation flag (observed as a
   ``run.cancelled`` event on the ExecuteRun stream) and returns immediately.
 
@@ -93,8 +94,30 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
         finally:
             self._stream_slots.release()
 
+    def ExecuteGuarded(
+        self,
+        request_iterator: Iterator[pb.RunRequest],
+        context: grpc.ServicerContext,
+    ) -> Iterator[pb.RunEvent]:
+        if not self._stream_slots.acquire(blocking=False):
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED, "Too many active streams"
+            )
+            return
+        try:
+            request = next(request_iterator, None)
+            if request is None:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "missing run")
+                return
+            yield from self._execute_run(request, context, request_iterator)
+        finally:
+            self._stream_slots.release()
+
     def _execute_run(
-        self, request: pb.RunRequest, context: grpc.ServicerContext
+        self,
+        request: pb.RunRequest,
+        context: grpc.ServicerContext,
+        confirmations: Iterator[pb.RunRequest] | None = None,
     ) -> Iterator[pb.RunEvent]:
         run_id = request.run_id or ""
         if not run_id:
@@ -113,6 +136,17 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
             context.abort(grpc.StatusCode.ALREADY_EXISTS, str(error))
             return
         try:
+            if confirmations is not None:
+                context.send_initial_metadata((("registered", run_id),))
+                confirmation = next(confirmations, None)
+                if (
+                    confirmation is None
+                    or confirmation.run_id != run_id
+                    or cancel_event.is_set()
+                    or not context.is_active()
+                ):
+                    context.abort(grpc.StatusCode.CANCELLED, "run not admitted")
+                    return
             provider = self._get_provider(request.model)
 
             from runtime.server.runner import build_registry

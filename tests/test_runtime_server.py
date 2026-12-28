@@ -187,7 +187,9 @@ class TestAgentRuntimeService:
         # import here to avoid a top-level dependency on the servicer
         from runtime.server.service import AgentRuntimeService
 
-        pbgrpc.add_AgentRuntimeServicer_to_server(AgentRuntimeService(), server)
+        pbgrpc.add_AgentRuntimeServicer_to_server(
+            AgentRuntimeService(max_runs=2), server
+        )
         port = server.add_insecure_port("localhost:0")
         server.start()
         try:
@@ -222,6 +224,46 @@ class TestAgentRuntimeService:
         assert [event.sequence for event in events] == list(
             range(1, len(events) + 1)
         )
+
+    def test_cancel_under_load(self, channel, monkeypatch):
+        import threading
+
+        from runtime.server.service import AgentRuntimeService
+
+        entered = threading.Barrier(3)
+        release = threading.Event()
+
+        class Blocked:
+            model = "blocked"
+
+            def respond(self, messages, tools):
+                entered.wait(5)
+                assert release.wait(8)
+                return reply(FakeMessage(None, [tool_call("id", "echo", {})]))
+
+        monkeypatch.setattr(
+            AgentRuntimeService, "_get_provider", lambda self: Blocked()
+        )
+        stub = pbgrpc.AgentRuntimeStub(channel)
+        streams = [
+            stub.ExecuteRun(pb.RunRequest(run_id=k, prompt="test"), timeout=12)
+            for k in ("a", "b")
+        ]
+        try:
+            entered.wait(5)
+            with pytest.raises(grpc.RpcError) as failure:
+                list(stub.ExecuteRun(pb.RunRequest(run_id="extra"), timeout=2))
+            assert failure.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+            for k in ("a", "b"):
+                assert stub.CancelRun(
+                    pb.CancelRunRequest(run_id=k), timeout=2
+                ).accepted
+        finally:
+            release.set()
+        for stream in streams:
+            kinds = [event.event_type for event in stream]
+            assert kinds[-1] == "run.cancelled"
+            assert "tool.called" not in kinds
 
     def test_cancel_unknown_run_is_accepted_false(self, channel) -> None:
         stub = pbgrpc.AgentRuntimeStub(channel)

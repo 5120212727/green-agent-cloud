@@ -36,7 +36,10 @@ def main(argv: list[str] | None = None) -> int:
         futures.ThreadPoolExecutor(max_workers=cfg.max_workers)
     )
     agent_runtime_pb2_grpc.add_AgentRuntimeServicer_to_server(  # type: ignore[no-untyped-call]
-        AgentRuntimeService(auto_approve=cfg.auto_approve), server
+        AgentRuntimeService(
+            auto_approve=cfg.auto_approve, max_runs=cfg.max_runs
+        ),
+        server,
     )
 
     port = server.add_insecure_port(cfg.listen_addr)

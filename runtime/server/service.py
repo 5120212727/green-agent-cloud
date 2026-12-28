@@ -10,7 +10,7 @@ Implements the two RPCs from ``proto/agent_runtime.proto``:
 The servicer keeps a registry of in-flight runs so ``CancelRun`` can reach a
 run it did not start. Each ``ExecuteRun`` runs in its own thread; the run loop
 polls the cancellation flag via the ``stop`` callback, so a cancel takes effect
-at the next step boundary without killing the worker thread.
+at the next cancellation checkpoint without killing the worker thread.
 """
 
 from __future__ import annotations
@@ -32,8 +32,11 @@ log = logging.getLogger("runtime.server.service")
 class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
     """Serves AgentRuntime over gRPC, delegating each run to the agent loop."""
 
-    def __init__(self, *, auto_approve: bool = False) -> None:
+    def __init__(
+        self, *, auto_approve: bool = False, max_runs: int = 8
+    ) -> None:
         self._auto_approve = auto_approve
+        self._max_runs = max_runs
         self._provider: Provider | None = None
         self._provider_lock = threading.Lock()
         # run_id -> threading.Event; set by CancelRun, polled by the loop.
@@ -58,6 +61,8 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
         with self._cancels_lock:
             if run_id in self._cancels:
                 raise ValueError(f"run {run_id} is already active")
+            if len(self._cancels) >= self._max_runs:
+                raise OverflowError("Runtime at capacity")
             self._cancels[run_id] = event
         return event
 
@@ -80,6 +85,9 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
 
         try:
             cancel_event = self._register(run_id)
+        except OverflowError as error:
+            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, str(error))
+            return
         except ValueError as error:
             context.abort(grpc.StatusCode.ALREADY_EXISTS, str(error))
             return

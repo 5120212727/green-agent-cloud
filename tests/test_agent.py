@@ -370,12 +370,29 @@ class TestRunAgent:
     def test_stop_between_steps_keeps_consistent_history(self) -> None:
         call = tool_call("c1", "echo", {})
         provider = FakeProvider([reply(FakeMessage(None, [call]))] * 3)
-        polls = iter([False, True])  # let step 1 run, stop before step 2
+        executed = []
+        tool = make_tool("echo", lambda args: executed.append(args))
         with pytest.raises(AgentError, match="Stopped by user") as info:
-            run(provider, stop=lambda: next(polls))
+            run(provider, registry={"echo": tool}, stop=lambda: bool(executed))
         roles = [m["role"] for m in info.value.messages]
         assert roles == ["system", "user", "assistant", "tool"]
         assert len(provider.calls) == 1
+
+    def test_cancel_between_tools_skips_remaining_calls(self) -> None:
+        calls = [tool_call(key, "echo", {}) for key in ("first", "second")]
+        executed = []
+        tool = make_tool("echo", lambda args: executed.append(args))
+        with pytest.raises(AgentError, match="Stopped by user") as info:
+            run(
+                FakeProvider([reply(FakeMessage(None, calls))]),
+                registry={"echo": tool},
+                stop=lambda: bool(executed),
+            )
+        assert len(executed) == 1
+        assert [m["tool_call_id"] for m in info.value.messages[-2:]] == [
+            "first",
+            "second",
+        ]
 
     def test_no_message_in_response(self) -> None:
         provider = FakeProvider([reply(None)])

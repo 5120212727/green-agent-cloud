@@ -18,17 +18,26 @@ class ServerConfig:
 
     listen_addr: str = "localhost:50051"
     auto_approve: bool = False
-    max_workers: int = 8
+    max_workers: int = 16
+    max_runs: int = 8
+
+    def __post_init__(self) -> None:
+        if not 0 < self.max_runs < self.max_workers:
+            raise ValueError(
+                "require 0 < RUNTIME_MAX_RUNS < RUNTIME_MAX_WORKERS"
+            )
 
 
 def load() -> ServerConfig:
     """Read configuration from the environment, applying defaults."""
+    workers = _getint("RUNTIME_MAX_WORKERS", 16)
     return ServerConfig(
         listen_addr=_getenv("RUNTIME_LISTEN_ADDR", "localhost:50051"),
         auto_approve=(
             _getenv("RUNTIME_AUTO_APPROVE", "") in {"1", "true", "yes"}
         ),
-        max_workers=_getint("RUNTIME_MAX_WORKERS", 8),
+        max_workers=workers,
+        max_runs=_getint("RUNTIME_MAX_RUNS", min(8, workers - 1)),
     )
 
 

@@ -161,6 +161,7 @@ class ToolContext:
     registry: dict[str, Tool]
     permissions: Approver
     emit: Callable[[str, dict[str, Any]], None]
+    stop: Callable[[], bool] | None = None
 
 
 def run_tool_call(call: object, context: ToolContext) -> Message:
@@ -188,7 +189,10 @@ def run_tool_call(call: object, context: ToolContext) -> Message:
         if args is None:
             raise ValueError("Invalid tool arguments.")
         if context.permissions.approve(tool, args):
-            result = tool.execute(args)
+            if context.stop and context.stop():
+                result = "DENIED: Run cancelled."
+            else:
+                result = tool.execute(args)
         else:
             result = "DENIED: User did not approve this tool call."
     except Exception as error:  # tool failures go back to the model
@@ -239,7 +243,7 @@ def run_agent(
 ) -> AgentResult:
     """Run the tool loop until the model answers without tool calls.
 
-    `stop` is polled before each step; when it returns True the loop ends
+    `stop` is polled around model and tool calls; a true value stops the loop
     with AgentError("Stopped by user.") and a history that is consistent
     (every tool call so far has its result), so the chat can continue.
 
@@ -265,17 +269,31 @@ def run_agent(
             _emit_structured(ledger, kind, data)
 
     messages = initial_messages(task, instructions, prior_messages)
-    context = ToolContext(registry, permissions, emit)
+
+    def check_stop(pending: Sequence[object] = ()) -> None:
+        if stop is None or not stop():
+            return
+        # An assistant tool batch needs a matching reply for every call.
+        for call in pending:
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": _field(call, "id"),
+                    "content": "DENIED: Run cancelled.",
+                }
+            )
+        if ledger is not None:
+            ledger.emit(EventType.RUN_CANCELLED)
+        raise AgentError("Stopped by user.", messages)
+
+    context = ToolContext(registry, permissions, emit, stop)
     tools = definitions(registry)
 
     if ledger is not None:
         ledger.emit(EventType.RUN_STARTED, {"task": task})
 
     for step in range(1, max_steps + 1):
-        if stop is not None and stop():
-            if ledger is not None:
-                ledger.emit(EventType.RUN_CANCELLED)
-            raise AgentError("Stopped by user.", messages)
+        check_stop()
         model = provider.model
         step_id = new_id()
         emit(
@@ -298,6 +316,7 @@ def run_agent(
                 )
             raise
 
+        check_stop()
         choices = _field(response, "choices") or []
         message = _field(choices[0], "message") if choices else None
         if message is None:
@@ -310,6 +329,7 @@ def run_agent(
         text = message_text(message)
         calls = _field(message, "tool_calls") or []
         if not calls:
+            check_stop()
             final_text = text or EMPTY_REPLY
             emit("assistant", {"text": final_text})
             if ledger is not None:
@@ -318,13 +338,16 @@ def run_agent(
                     {"step": step, "step_id": step_id},
                     step_id=step_id,
                 )
+                check_stop()
                 ledger.emit(EventType.RUN_COMPLETED, {"text": final_text})
             return AgentResult(text=final_text, messages=messages)
         if text:
             emit("assistant", {"text": text})
 
-        for call in calls:
+        for index, call in enumerate(calls):
+            check_stop(calls[index:])
             messages.append(run_tool_call(call, context))
+        check_stop()
 
         if ledger is not None:
             ledger.emit(

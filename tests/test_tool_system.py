@@ -61,7 +61,7 @@ class TestCommandRunner:
             calls.append((argv, bool(kwargs["shell"])))
             return "exit_code: 0"
 
-        monkeypatch.setattr("agent.command.os.name", "nt")
+        monkeypatch.setattr("agent.command.IS_WINDOWS", True)
         monkeypatch.setattr(
             "agent.command.shell_executable",
             lambda: r"C:\\Program Files\\Git\\bin\\bash.exe",

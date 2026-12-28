@@ -19,10 +19,11 @@ import signal
 import subprocess
 import sys
 from collections.abc import Sequence
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from agent.textfile import truncate_middle
 
+IS_WINDOWS = os.name == "nt"
 DEFAULT_TIMEOUT = 30.0
 MAX_TIMEOUT = 600.0
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
@@ -46,7 +47,7 @@ def shell_executable() -> str | None:
     cannot launch them reliably.  Prefer a native Git-for-Windows binary
     when available, then fall back to the normal PATH lookup.
     """
-    if os.name == "nt":
+    if IS_WINDOWS:
         candidates = [
             os.path.join(
                 os.environ.get("PROGRAMFILES", ""), "Git", "bin", "bash.exe"
@@ -156,11 +157,11 @@ def run_command(
     command: str, cwd: Path, timeout: float = DEFAULT_TIMEOUT
 ) -> str:
     """Run `command` through the shell with `cwd` as working directory."""
-    if os.name == "nt":
+    if IS_WINDOWS:
         executable = shell_executable()
         if (
             executable is not None
-            and Path(executable).name.lower() != "cmd.exe"
+            and PureWindowsPath(executable).name.lower() != "cmd.exe"
         ):
             return _run(
                 [executable, "-c", command],

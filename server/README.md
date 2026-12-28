@@ -44,6 +44,14 @@ API 启动时执行 `server/internal/db/migrations/*.sql`。迁移版本记录�
 3. 每 5 秒扫描过期租约。超时、临时网络故障和 Runtime 标记为可重试的错误分别在 2、10、30 秒后重新调度。每次尝试使用新的 Run ID 和工作区，`attempt_count` 从 1 开始。使用任务的 `/runs` 接口查看全部尝试。取消不重试；不可重试的失败和耗尽重试的任务将最终 Run ID 投递到 `green.runs.dead`。
 4. 这是至少一次投递和按 Run 重启，不是从中间步骤恢复。外部副作用需要工具自身保证幂等。队列和数据库应按部署隔离，多个 Worker 可以共享同一套服务。
 
+## 取消与故障处理
+
+升级时先停旧 Worker，部署支持 `ExecuteGuarded` 的 Python Runtime，运行数据库迁移 `004_task_cancel.sql` 并更新 API，再启动新 Worker。API 与 Worker 需要连接同一个 Runtime 实例，运行中的取消标记保存在该实例内存中。
+
+- 取消意图保存在 Task 上。恢复事务在创建重试前锁定 Task，取消请求也在该锁内定位当前尝试。对于已领取的任务，Runtime 注册后等待 Worker 复核租约和取消标记才启动。已经进入执行的工具仍按协作式取消处理，不能撤销已发生的副作用。
+- Outbox 发布与消费分别持有 RabbitMQ 连接，任一连接失败后独立等待 2 秒重连。发布超时不会取消正在执行的任务。
+- 对 `40001` 和 `40P01`，Worker 分别等待 25、50 毫秒后重试同一事件事务，最多共 3 次。`control.failed` 中的 `retryable` 表示错误是否为瞬态，`attempt` 表示 Run 尝试次数。事件写入重试耗尽后不自动重跑 Agent。详细错误仅写入服务日志。
+
 ## 任务请求
 
 ```json

@@ -16,6 +16,7 @@ import (
 	pb "github.com/5120212727/green-agent-cloud/server/gen/agentruntime/v1"
 	"github.com/5120212727/green-agent-cloud/server/internal/model"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -49,8 +50,10 @@ func prepareWorkspace(path string) error {
 }
 
 func (s *Server) startRun(ctx context.Context, run model.Run) error {
+	source, code := "worker", "WORKSPACE_FAILED"
 	err := prepareWorkspace(run.Workspace)
 	if err == nil {
+		source, code = "runtime", "EXECUTION_FAILED"
 		admit := func() error {
 			var requested bool
 			if err := s.renew(ctx, run); err != nil {
@@ -71,6 +74,7 @@ func (s *Server) startRun(ctx context.Context, run model.Run) error {
 				return err
 			}
 			if err := s.record(ctx, run.WorkerID, rec, retryEvent(rec)); err != nil {
+				source, code = "postgres", "EVENT_PERSIST_FAILED"
 				return err
 			}
 			return nil
@@ -101,7 +105,24 @@ func (s *Server) startRun(ctx context.Context, run model.Run) error {
 	s.log.Error("run interrupted", "run_id", run.ID, "error", err)
 	cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return s.record(cleanup, run.WorkerID, interrupted(run.ID, kind), retry)
+	failure := interrupted(run.ID, kind)
+	category := "internal"
+	transient := retry
+	if source == "postgres" {
+		category, transient = databaseFailure(err)
+		// Exhausting event retries is not permission to replay tool side effects.
+		retry = false
+	} else if source == "runtime" {
+		category = status.Code(err).String()
+		if errors.Is(err, io.EOF) {
+			category = "stream_closed"
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			category = "deadline_exceeded"
+		}
+	}
+	failure.Payload, _ = json.Marshal(map[string]any{"error": "run interrupted before terminal event", "error_code": code, "source": source, "error_type": category, "retryable": transient, "attempt": run.AttemptCount})
+	return s.record(cleanup, run.WorkerID, failure, retry)
 }
 
 func retryEvent(rec model.RunEvent) bool {
@@ -172,7 +193,42 @@ func (s *Server) appendEvent(rec model.RunEvent) error {
 	return s.record(context.Background(), "", rec, false)
 }
 
+func databaseFailure(err error) (string, bool) {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) {
+		switch pg.Code {
+		case "40001":
+			return "serialization_failure", true
+		case "40P01":
+			return "deadlock_detected", true
+		default:
+			return "database_error", false
+		}
+	}
+	return "event_write_failed", false
+}
+
 func (s *Server) record(ctx context.Context, worker string, rec model.RunEvent, retry bool) error {
+	// Both SQL states guarantee the previous transaction was aborted.
+	// Never blindly replay an ambiguous connection/commit failure.
+	for attempt := 0; ; attempt++ {
+		err := s.recordOnce(ctx, worker, rec, retry)
+		if err == nil {
+			return nil
+		}
+		if _, transient := databaseFailure(err); !transient || attempt >= 2 {
+			return err
+		}
+		s.log.Warn("retrying event transaction", "run_id", rec.RunID, "event_id", rec.ID, "error", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After((25 * time.Millisecond) << attempt):
+		}
+	}
+}
+
+func (s *Server) recordOnce(ctx context.Context, worker string, rec model.RunEvent, retry bool) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var run model.Run
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&run, "id = ?", rec.RunID).Error; err != nil {

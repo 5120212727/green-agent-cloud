@@ -49,6 +49,11 @@ func newJob(t *testing.T) (*Server, model.Run) {
 		}
 		return enqueue(tx, run, 0)
 	}))
+	// Fault-injection cases may leave dead letters pending. Do not publish
+	// them into another test's broker session.
+	t.Cleanup(func() {
+		check(t, store.Exec(`DELETE FROM run_outbox WHERE run_id IN (SELECT id FROM runs WHERE task_id=?)`, task.ID).Error)
+	})
 	return New(store, fakeRuntime{}, slog.Default(), root), run
 }
 

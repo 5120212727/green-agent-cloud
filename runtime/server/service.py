@@ -33,10 +33,15 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
     """Serves AgentRuntime over gRPC, delegating each run to the agent loop."""
 
     def __init__(
-        self, *, auto_approve: bool = False, max_runs: int = 8
+        self,
+        *,
+        auto_approve: bool = False,
+        max_runs: int = 8,
+        max_streams: int = 8,
     ) -> None:
         self._auto_approve = auto_approve
         self._max_runs = max_runs
+        self._stream_slots = threading.BoundedSemaphore(max_streams)
         self._provider: Provider | None = None
         self._provider_lock = threading.Lock()
         # run_id -> threading.Event; set by CancelRun, polled by the loop.
@@ -76,6 +81,21 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
         self, request: pb.RunRequest, context: grpc.ServicerContext
     ) -> Iterator[pb.RunEvent]:
         """Start a run and stream its events until a terminal state."""
+        # A slow reader can hold an RPC worker after its Agent has exited.
+        # Never wait for admission on a worker needed by CancelRun.
+        if not self._stream_slots.acquire(blocking=False):
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED, "Too many active streams"
+            )
+            return
+        try:
+            yield from self._execute_run(request, context)
+        finally:
+            self._stream_slots.release()
+
+    def _execute_run(
+        self, request: pb.RunRequest, context: grpc.ServicerContext
+    ) -> Iterator[pb.RunEvent]:
         run_id = request.run_id or ""
         if not run_id:
             context.abort(

@@ -20,8 +20,13 @@ class ServerConfig:
     auto_approve: bool = False
     max_workers: int = 16
     max_runs: int = 8
+    max_streams: int = 8
 
     def __post_init__(self) -> None:
+        if not 0 < self.max_streams < self.max_workers:
+            raise ValueError(
+                "require 0 < RUNTIME_MAX_STREAMS < RUNTIME_MAX_WORKERS"
+            )
         if not 0 < self.max_runs < self.max_workers:
             raise ValueError(
                 "require 0 < RUNTIME_MAX_RUNS < RUNTIME_MAX_WORKERS"
@@ -37,6 +42,7 @@ def load() -> ServerConfig:
             _getenv("RUNTIME_AUTO_APPROVE", "") in {"1", "true", "yes"}
         ),
         max_workers=workers,
+        max_streams=_getint("RUNTIME_MAX_STREAMS", min(8, workers - 1)),
         max_runs=_getint("RUNTIME_MAX_RUNS", min(8, workers - 1)),
     )
 

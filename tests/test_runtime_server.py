@@ -300,6 +300,21 @@ class TestExecuteBridge:
         assert events[-1].event_type == "run.failed"
 
 
+def test_stream_capacity_config(monkeypatch):
+    from runtime.server.config import load
+
+    monkeypatch.setenv("RUNTIME_MAX_WORKERS", "4")
+    monkeypatch.setenv("RUNTIME_MAX_RUNS", "2")
+    monkeypatch.delenv("RUNTIME_MAX_STREAMS", raising=False)
+    assert load().max_streams == 3
+    monkeypatch.setenv("RUNTIME_MAX_STREAMS", "1")
+    assert load().max_streams == 1
+    for invalid in ("0", "4", "5"):
+        monkeypatch.setenv("RUNTIME_MAX_STREAMS", invalid)
+        with pytest.raises(ValueError, match="RUNTIME_MAX_STREAMS"):
+            load()
+
+
 class TestAgentRuntimeService:
     """End-to-end: a real in-process gRPC server + generated stub."""
 
@@ -307,7 +322,7 @@ class TestAgentRuntimeService:
     def service(self):
         from runtime.server.service import AgentRuntimeService
 
-        return AgentRuntimeService(max_runs=2)
+        return AgentRuntimeService(max_runs=2, max_streams=3)
 
     @pytest.fixture()
     def channel(self, service):
@@ -318,7 +333,10 @@ class TestAgentRuntimeService:
         port = server.add_insecure_port("localhost:0")
         server.start()
         try:
-            yield grpc.insecure_channel(f"localhost:{port}")
+            with grpc.insecure_channel(
+                f"localhost:{port}", options=[("grpc.http2.bdp_probe", 0)]
+            ) as channel:
+                yield channel
         finally:
             server.stop(grace=0.1)
 
@@ -485,6 +503,81 @@ class TestAgentRuntimeService:
             assert kinds[-1] == "run.cancelled"
             assert "tool.called" not in kinds
 
+    @staticmethod
+    def assert_stream_capacity_restored(service):
+        slots = service._stream_slots
+        for _ in range(3):
+            assert slots.acquire(timeout=2)
+        for _ in range(3):
+            slots.release()
+
+    def test_slow_readers_leave_capacity_for_cancel(
+        self, channel, service, monkeypatch
+    ):
+        import threading
+
+        # Four RPC workers, three streams, two execution slots. Start the
+        # slow readers sequentially so their Agents have already finished.
+        done = {key: threading.Event() for key in ("a", "b")}
+        unregister = service._unregister
+        entered, release = threading.Event(), threading.Event()
+
+        def finish(run_id):
+            unregister(run_id)
+            if run_id in done:
+                done[run_id].set()
+
+        class Blocked:
+            model = "busy"
+
+            def respond(self, messages, tools):
+                entered.set()
+                assert release.wait(10)
+                return reply(FakeMessage("done"))
+
+        def provider(model):
+            if model == "busy":
+                return Blocked()
+            # Larger than the fixed HTTP/2 receive window, below the
+            # per-message limit. Leave both clients unread.
+            text = "x" * (3 * 1024 * 1024) if model == "slow" else "ok"
+            return FakeProvider([reply(FakeMessage(text))])
+
+        monkeypatch.setattr(service, "_get_provider", provider)
+        monkeypatch.setattr(service, "_unregister", finish)
+        stub = pbgrpc.AgentRuntimeStub(channel)
+        slow = []
+        try:
+            for key, finished in done.items():
+                slow.append(
+                    stub.ExecuteRun(
+                        pb.RunRequest(run_id=key, model="slow"), timeout=15
+                    )
+                )
+                assert finished.wait(3)
+            busy = stub.ExecuteRun(
+                pb.RunRequest(run_id="busy", model="busy"), timeout=12
+            )
+            assert entered.wait(3)
+            with pytest.raises(grpc.RpcError) as error:
+                list(stub.ExecuteRun(pb.RunRequest(run_id="extra"), timeout=2))
+            assert error.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+            assert stub.CancelRun(
+                pb.CancelRunRequest(run_id="busy"), timeout=2
+            ).accepted
+        finally:
+            release.set()
+            for stream in slow:
+                stream.cancel()
+        assert list(busy)[-1].event_type == "run.cancelled"
+        self.assert_stream_capacity_restored(service)
+        assert (
+            list(stub.ExecuteRun(pb.RunRequest(run_id="next"), timeout=2))[
+                -1
+            ].event_type
+            == "run.completed"
+        )
+
     def test_disconnect_keeps_slot_until_tool_returns(
         self, channel, service, monkeypatch
     ):
@@ -589,6 +682,7 @@ class TestAgentRuntimeService:
             assert list(events)[-1].event_type == expected[mode]
         unregister.assert_called_once_with("slot")
         assert not service._cancels
+        self.assert_stream_capacity_restored(service)
 
     def test_cancel_unknown_run_is_accepted_false(self, channel) -> None:
         stub = pbgrpc.AgentRuntimeStub(channel)

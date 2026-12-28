@@ -49,7 +49,12 @@ Environment variables (see `runtime/server/config.py`):
 | `RUNTIME_LISTEN_ADDR`  | `localhost:50051`| gRPC listen address              |
 | `RUNTIME_AUTO_APPROVE` | unset            | `1`/`true`/`yes` auto-approves   |
 | `RUNTIME_MAX_WORKERS`  | `16`             | gRPC thread pool size |
-| `RUNTIME_MAX_RUNS` | `min(8, workers - 1)` | concurrent runs; excess requests fail with RESOURCE_EXHAUSTED so CancelRun has capacity |
+| `RUNTIME_MAX_RUNS` | `min(8, workers - 1)` | concurrent Agent executions, including those still running after disconnect |
+| `RUNTIME_MAX_STREAMS` | `min(8, workers - 1)` | concurrent ExecuteRun streams, including those draining buffered events |
+
+Both limits must be positive and below `RUNTIME_MAX_WORKERS`. Exceeding
+either limit returns `RESOURCE_EXHAUSTED` immediately. The stream limit
+reserves at least one RPC worker for `CancelRun` even with slow readers.
 
 > Remote runs are non-interactive: anything the permission policy cannot
 > resolve locally (e.g. a dangerous command, or a write outside a git

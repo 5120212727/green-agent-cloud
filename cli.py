@@ -113,7 +113,9 @@ def render_event(event: dict[str, Any], palette: Palette) -> str:
 def setup_readline(history_file: Path = HISTORY_FILE) -> bool:
     """Enable line editing and persistent history when readline exists."""
     try:
-        import readline
+        from importlib import import_module
+
+        readline = import_module("readline")
     except ImportError:  # pragma: no cover - Windows
         return False
     with contextlib.suppress(OSError):

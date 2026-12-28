@@ -114,9 +114,13 @@ def _candidate_from_json(raw: str) -> MemoryCandidate | None:
     value = data.get("value")
     category = data.get("category")
     confidence = data.get("confidence")
-    if not all(
-        isinstance(item, str) and item.strip()
-        for item in (key, value, category)
+    if not (
+        isinstance(key, str)
+        and key.strip()
+        and isinstance(value, str)
+        and value.strip()
+        and isinstance(category, str)
+        and category.strip()
     ):
         return None
     if not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:

@@ -36,10 +36,8 @@ func (s *Server) createTask(c *gin.Context) {
 		return
 	}
 	if req.Title == "" {
-		req.Title = strings.TrimSpace(req.Prompt)
-		if len(req.Title) > 120 {
-			req.Title = req.Title[:120]
-		}
+		title := []rune(strings.TrimSpace(req.Prompt))
+		req.Title = string(title[:min(len(title), 120)])
 	}
 	if req.Key != nil {
 		key := strings.TrimSpace(*req.Key)

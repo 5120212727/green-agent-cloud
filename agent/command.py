@@ -17,6 +17,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -89,7 +90,7 @@ def format_result(exit_code: int | str, stdout: str, stderr: str) -> str:
 
 def _kill_tree(process: subprocess.Popen[bytes]) -> None:
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             subprocess.run(
                 ["taskkill", "/PID", str(process.pid), "/T", "/F"],
                 stdin=subprocess.DEVNULL,
@@ -116,22 +117,22 @@ def _run(
     shell: bool,
 ) -> str:
     env = {**os.environ, **QUIET_ENV}
-    popen_kwargs: dict[str, object] = {
-        "cwd": cwd,
-        "env": env,
-        "shell": shell,
-        "executable": shell_executable() if shell else None,
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-    }
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        popen_kwargs["start_new_session"] = True
-
+    flags = (
+        subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+    )
     try:
-        process = subprocess.Popen(argv, **popen_kwargs)
+        process = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            shell=shell,
+            executable=shell_executable() if shell else None,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=flags,
+            start_new_session=sys.platform != "win32",
+        )
     except OSError as error:
         return format_result("error", "", str(error))
 

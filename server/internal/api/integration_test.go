@@ -98,7 +98,8 @@ func TestPhaseTwoFlow(t *testing.T) {
 	if projectList.code != 200 {
 		t.Fatalf("projects: %d", projectList.code)
 	}
-	first := request(router, http.MethodPost, "/api/v1/projects/"+project+"/tasks", token, `{"prompt":"Say done","idempotency_key":"`+suffix+`"}`)
+	title := "A" + strings.Repeat("中", 118) + "🌱"
+	first := request(router, http.MethodPost, "/api/v1/projects/"+project+"/tasks", token, `{"prompt":"`+title+`末尾","idempotency_key":"`+suffix+`"}`)
 	second := request(router, http.MethodPost, "/api/v1/projects/"+project+"/tasks", token, `{"prompt":"Changed request","idempotency_key":"`+suffix+`"}`)
 	if first.code != 201 || second.code != 200 {
 		t.Fatalf("task idempotency: %d %d %v", first.code, second.code, second.body)
@@ -107,6 +108,10 @@ func TestPhaseTwoFlow(t *testing.T) {
 		t.Fatal("idempotent retry created a different task/run")
 	}
 	taskID := first.body["task_id"].(string)
+	detail := request(router, http.MethodGet, "/api/v1/tasks/"+taskID, token, "")
+	if detail.body["title"] != title {
+		t.Fatalf("unexpected generated title: %v", detail.body["title"])
+	}
 	runID := first.body["run_id"].(string)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {

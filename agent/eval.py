@@ -95,8 +95,13 @@ def load_cases(path: Path) -> list[EvalCase]:
         name = record.get("name")
         task = record.get("task")
         expected = record.get("expected")
-        if not all(
-            isinstance(value, str) and value for value in (name, task, expected)
+        if not (
+            isinstance(name, str)
+            and name
+            and isinstance(task, str)
+            and task
+            and isinstance(expected, str)
+            and expected
         ):
             raise ValueError(
                 f"Evaluation line {line_number} needs non-empty "
@@ -125,7 +130,7 @@ def report_json(report: EvalReport) -> str:
 
 def demo_session_factory() -> Session:
     """Return a deterministic demo session without an API or network."""
-    from agent.permissions import Permissions
+    from agent.permissions import Decision, Permissions
     from agent.tools import Environment, load_tools
     from agent.workspace import Workspace
 
@@ -152,7 +157,7 @@ def demo_session_factory() -> Session:
 
     workspace = Workspace(Path.cwd())
     registry = load_tools(Environment(workspace))
-    permissions = Permissions(workspace, lambda _description: False)
+    permissions = Permissions(workspace, lambda _description: Decision.DENY)
     return Session(
         provider=DemoProvider(), registry=registry, permissions=permissions
     )
@@ -185,11 +190,12 @@ def main(argv: list[str] | None = None) -> int:
         module_name, separator, function_name = args.factory.partition(":")
         if not separator or not module_name or not function_name:
             parser.error("--factory must use module:function syntax")
-        factory = getattr(
+        candidate = getattr(
             importlib.import_module(module_name), function_name, None
         )
-        if not callable(factory):
+        if not callable(candidate):
             parser.error(f"Session factory not found: {args.factory}")
+        factory = candidate
     report = run_evaluations(cases, factory)
     print(report_json(report) if args.json else report.summary())
     return 0 if report.passed == report.total else 1

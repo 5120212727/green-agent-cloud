@@ -127,7 +127,7 @@ class FileViewer(VerticalScroll):
             content = content[:MAX_VIEW_CHARS]
             note = " (truncated)"
         try:
-            relative = str(path.relative_to(self.root))
+            relative = path.relative_to(self.root).as_posix()
         except ValueError:
             relative = str(path)
         self.border_title = relative + note

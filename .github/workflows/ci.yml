@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, "feature/*"]
+    branches: [master, "feat/**", "feature/**", "fix/**"]
   pull_request:
 
 jobs:
@@ -20,7 +20,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: uv sync --extra tui
+        run: uv sync --locked --extra tui
 
       - name: Lint
         run: uv run ruff check .

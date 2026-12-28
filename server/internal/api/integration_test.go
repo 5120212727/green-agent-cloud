@@ -23,6 +23,9 @@ type fakeRuntime struct{}
 func (fakeRuntime) ExecuteRun(_ context.Context, req *pb.RunRequest, emit func(*pb.RunEvent) error) error {
 	for seq, kind := range []string{"run.created", "run.started", "step.started", "run.completed"} {
 		ev := &pb.RunEvent{EventId: uuid.NewString(), RunId: req.RunId, Sequence: int64(seq + 1), EventType: kind, Payload: []byte(`{}`), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+		if kind == "step.started" {
+			ev.StepId = "sample-step"
+		}
 		if err := emit(ev); err != nil {
 			return err
 		}
@@ -118,6 +121,9 @@ func TestPhaseTwoFlow(t *testing.T) {
 		t.Fatalf("unexpected generated title: %v", detail.body["title"])
 	}
 	runID := first.body["run_id"].(string)
+	if err := srv.ProcessRun(context.Background(), uuid.MustParse(runID), "test"); err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		r := request(router, http.MethodGet, "/api/v1/runs/"+runID, token, "")
@@ -129,6 +135,10 @@ func TestPhaseTwoFlow(t *testing.T) {
 	completed := request(router, http.MethodGet, "/api/v1/runs/"+runID, token, "")
 	if completed.body["status"] != string(model.StatusCompleted) {
 		t.Fatalf("run not completed: %v", completed.body)
+	}
+	steps := request(router, http.MethodGet, "/api/v1/runs/"+runID+"/steps", token, "")
+	if steps.code != 200 || len(steps.body["steps"].([]any)) != 1 {
+		t.Fatalf("missing steps: %v", steps)
 	}
 	events := request(router, http.MethodGet, "/api/v1/runs/"+runID+"/events?after=2", token, "")
 	if events.code != 200 || len(events.body["events"].([]any)) != 2 {
@@ -168,7 +178,7 @@ func TestPhaseTwoFlow(t *testing.T) {
 	}
 	otherLogin := request(router, http.MethodPost, "/api/v1/auth/login", "", `{"email":"other-`+suffix+`@example.com","password":"correct horse battery"}`)
 	otherToken := otherLogin.body["token"].(string)
-	for _, path := range []string{"/api/v1/projects/" + project, "/api/v1/tasks/" + taskID, "/api/v1/runs/" + runID, "/api/v1/runs/" + runID + "/events"} {
+	for _, path := range []string{"/api/v1/projects/" + project, "/api/v1/tasks/" + taskID, "/api/v1/runs/" + runID, "/api/v1/runs/" + runID + "/events", "/api/v1/runs/" + runID + "/steps"} {
 		r := request(router, http.MethodGet, path, otherToken, "")
 		if r.code != 404 {
 			t.Fatalf("another user accessed %s: %d", path, r.code)

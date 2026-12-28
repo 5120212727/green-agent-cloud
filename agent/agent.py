@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 
-from agent.llm import ModelCancelled, Provider
+from agent.llm import ModelCancelled, Provider, is_retryable, status_of
 from agent.tools import Args, Tool, definitions
 
 if TYPE_CHECKING:
@@ -323,7 +323,16 @@ def run_agent(
             if ledger is not None:
                 ledger.emit(
                     EventType.RUN_FAILED,
-                    {"error": str(error), "error_type": type(error).__name__},
+                    {
+                        "error": str(error),
+                        "error_type": type(error).__name__,
+                        "retryable": is_retryable(error)
+                        or isinstance(error, (TimeoutError, ConnectionError))
+                        or (
+                            status_of(error) is None
+                            and isinstance(error.__cause__, OSError)
+                        ),
+                    },
                 )
             raise
 

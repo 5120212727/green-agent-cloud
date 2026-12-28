@@ -56,6 +56,7 @@ type Project struct {
 // Task is a user-created piece of work. A task may produce several runs
 // (one per attempt).
 type Task struct {
+	AttemptCount   int       `json:"attempt_count"`
 	ProjectID      uuid.UUID `gorm:"type:uuid;not null;uniqueIndex:tasks_project_idempotency,priority:1;index" json:"project_id"`
 	CreatorID      uuid.UUID `gorm:"type:uuid;not null" json:"creator_id"`
 	Title          string    `json:"title"`
@@ -72,13 +73,17 @@ type Task struct {
 
 // Run is one execution of a task.
 type Run struct {
-	ID        uuid.UUID `gorm:"type:uuid;primaryKey" json:"id"`
-	TaskID    uuid.UUID `gorm:"type:uuid;index" json:"task_id"`
-	Status    RunStatus `gorm:"index" json:"status"`
-	Workspace string    `json:"-"`
-	Prompt    string    `gorm:"type:text" json:"prompt"`
-	Model     string    `json:"model"`
-	MaxSteps  int       `json:"max_steps"`
+	AttemptCount    int        `json:"attempt_count"`
+	WorkerID        string     `gorm:"default:null" json:"worker_id,omitempty"`
+	LeaseUntil      *time.Time `json:"lease_until,omitempty"`
+	CancelRequested bool       `json:"cancel_requested"`
+	ID              uuid.UUID  `gorm:"type:uuid;primaryKey" json:"id"`
+	TaskID          uuid.UUID  `gorm:"type:uuid;index" json:"task_id"`
+	Status          RunStatus  `gorm:"index" json:"status"`
+	Workspace       string     `json:"-"`
+	Prompt          string     `gorm:"type:text" json:"prompt"`
+	Model           string     `json:"model"`
+	MaxSteps        int        `json:"max_steps"`
 
 	CreatedAt  time.Time  `json:"created_at"`
 	StartedAt  *time.Time `json:"started_at"`
@@ -98,4 +103,13 @@ type RunEvent struct {
 	StepID    *string         `json:"step_id,omitempty"`
 	Payload   json.RawMessage `gorm:"type:jsonb" json:"payload"`
 	CreatedAt time.Time       `json:"created_at"`
+}
+
+// RunStep is projected in the same transaction as its source events.
+type RunStep struct {
+	RunID      uuid.UUID  `json:"run_id"`
+	StepID     string     `json:"step_id"`
+	Status     RunStatus  `json:"status"`
+	StartedAt  time.Time  `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }

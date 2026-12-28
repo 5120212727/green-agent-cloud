@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -45,38 +48,80 @@ func prepareWorkspace(path string) error {
 	return os.CopyFS(path, os.DirFS(source))
 }
 
-func (s *Server) startRun(run model.Run) {
+func (s *Server) startRun(ctx context.Context, run model.Run) error {
 	err := prepareWorkspace(run.Workspace)
 	if err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		defer cancel()
+		if err := s.renew(ctx, run); err != nil {
+			return err
+		}
+		var requested bool
+		if err := s.db.WithContext(ctx).Raw("SELECT cancel_requested FROM runs WHERE id=?", run.ID).Scan(&requested).Error; err != nil {
+			return err
+		}
+		if requested {
+			return s.record(ctx, run.WorkerID, interrupted(run.ID, "control.cancelled"), false)
+		}
 		req := &pb.RunRequest{RunId: run.ID.String(), TaskId: run.TaskID.String(), Workspace: run.Workspace, Prompt: run.Prompt, Model: run.Model, MaxSteps: int32(run.MaxSteps)}
 		err = s.rt.ExecuteRun(ctx, req, func(ev *pb.RunEvent) error {
 			rec, err := decodeEvent(run.ID, ev)
 			if err != nil {
 				return err
 			}
-			return s.appendEvent(rec)
+			if err := s.record(ctx, run.WorkerID, rec, retryEvent(rec)); err != nil {
+				return err
+			}
+			if rec.EventType == "run.created" || rec.EventType == "run.started" {
+				if err := s.db.WithContext(ctx).Raw("SELECT cancel_requested FROM runs WHERE id=?", run.ID).Scan(&requested).Error; err != nil {
+					return err
+				}
+				if requested {
+					_, err := s.rt.CancelRun(ctx, run.ID.String(), "cancelled before start")
+					return err
+				}
+			}
+			return nil
 		})
 		if ctx.Err() == context.DeadlineExceeded {
 			err = context.DeadlineExceeded
 		}
 	}
 	if err == nil {
-		return
+		return nil
 	}
-	s.log.Error("run interrupted", "run_id", run.ID, "error", err)
-	// A control-plane failure is distinct from a runtime lifecycle event.
+	if ctx.Err() == context.Canceled {
+		return ctx.Err()
+	} // shutdown or lost lease; let recovery decide
 	kind := "control.failed"
+	retry := errors.Is(err, io.EOF)
+	switch status.Code(err) {
+	case codes.Unavailable, codes.ResourceExhausted, codes.Aborted:
+		retry = true
+	case codes.DeadlineExceeded:
+		kind = "control.timeout"
+		retry = true
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		kind = "control.timeout"
-	} else if errors.Is(err, context.Canceled) {
-		kind = "control.cancelled"
+		retry = true
 	}
-	rec := model.RunEvent{ID: uuid.New(), RunID: run.ID, EventType: kind, CreatedAt: time.Now().UTC(), Payload: json.RawMessage(`{"error":"run interrupted before terminal event"}`)}
-	if err := s.appendEvent(rec); err != nil {
-		s.log.Error("record run failure", "run_id", run.ID, "error", err)
+	s.log.Error("run interrupted", "run_id", run.ID, "error", err)
+	cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.record(cleanup, run.WorkerID, interrupted(run.ID, kind), retry)
+}
+
+func retryEvent(rec model.RunEvent) bool {
+	if rec.EventType == "run.timeout" {
+		return true
 	}
+	var detail struct {
+		Retryable bool `json:"retryable"`
+	}
+	return rec.EventType == "run.failed" && json.Unmarshal(rec.Payload, &detail) == nil && detail.Retryable
+}
+
+func interrupted(id uuid.UUID, kind string) model.RunEvent {
+	return model.RunEvent{ID: uuid.New(), RunID: id, EventType: kind, CreatedAt: time.Now().UTC(), Payload: json.RawMessage(`{"error":"run interrupted before terminal event"}`)}
 }
 
 func decodeEvent(id uuid.UUID, ev *pb.RunEvent) (model.RunEvent, error) {
@@ -130,63 +175,110 @@ func transition(from model.RunStatus, kind string) (model.RunStatus, error) {
 
 // Serialize sequence checks and commit the event, Run and Task together.
 func (s *Server) appendEvent(rec model.RunEvent) error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
+	return s.record(context.Background(), "", rec, false)
+}
+
+func (s *Server) record(ctx context.Context, worker string, rec model.RunEvent, retry bool) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var run model.Run
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&run, "id = ?", rec.RunID).Error; err != nil {
 			return err
 		}
-		var next int64
-		if err := tx.Raw("SELECT COALESCE(MAX(sequence),0)+1 FROM run_events WHERE run_id=?", run.ID).Scan(&next).Error; err != nil {
-			return err
+		if run.WorkerID != worker {
+			return errLeaseLost
 		}
-		if rec.Sequence == 0 {
-			rec.Sequence = next
-		} else if rec.Sequence < next {
-			// Compare JSONB semantically and timestamps at PostgreSQL precision.
-			var identical bool
-			err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM run_events
+		if worker != "" {
+			var valid bool
+			if err := tx.Raw(`SELECT lease_until>clock_timestamp() FROM runs WHERE id=?`, run.ID).Scan(&valid).Error; err != nil {
+				return err
+			}
+			if !valid {
+				return errLeaseLost
+			}
+		}
+		return commitEvent(tx, run, rec, retry)
+	})
+}
+
+func commitEvent(tx *gorm.DB, run model.Run, rec model.RunEvent, retry bool) error {
+	var next int64
+	if err := tx.Raw("SELECT COALESCE(MAX(sequence),0)+1 FROM run_events WHERE run_id=?", run.ID).Scan(&next).Error; err != nil {
+		return err
+	}
+	if rec.Sequence == 0 {
+		rec.Sequence = next
+	} else if rec.Sequence < next {
+		// Compare JSONB semantically and timestamps at PostgreSQL precision.
+		var identical bool
+		err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM run_events
                 WHERE run_id=? AND sequence=? AND id=? AND event_type=?
                   AND step_id IS NOT DISTINCT FROM ? AND payload=CAST(? AS jsonb)
                   AND created_at=?)`, run.ID, rec.Sequence, rec.ID, rec.EventType, rec.StepID, string(rec.Payload), rec.CreatedAt.Truncate(time.Microsecond)).Scan(&identical).Error
-			if err != nil {
-				return err
-			}
-			if identical {
-				return nil
-			}
-			return errors.New("conflicting event at existing sequence")
-		} else if rec.Sequence != next || (rec.EventType == "run.created" && next != 1) {
-			return errors.New("unexpected event sequence")
-		}
-		status, err := transition(run.Status, rec.EventType)
 		if err != nil {
 			return err
 		}
-		if err := tx.Create(&rec).Error; err != nil {
-			return err
-		}
-		if status == run.Status {
+		if identical {
 			return nil
 		}
-		changes := map[string]any{"status": status}
-		if status == model.StatusRunning {
-			changes["started_at"] = rec.CreatedAt
-		}
-		if terminal(status) {
-			changes["finished_at"] = rec.CreatedAt
-		}
-		if status == model.StatusFailed || status == model.StatusTimeout {
-			var detail struct {
-				Error string `json:"error"`
-			}
-			if err := json.Unmarshal(rec.Payload, &detail); err != nil {
-				return err
-			}
-			changes["error"] = detail.Error
-		}
-		if err := tx.Model(&run).Updates(changes).Error; err != nil {
+		return errors.New("conflicting event at existing sequence")
+	} else if rec.Sequence != next || (rec.EventType == "run.created" && next != 1) {
+		return errors.New("unexpected event sequence")
+	}
+	if rec.EventType == "control.failed" || rec.EventType == "control.timeout" || rec.EventType == "run.failed" || rec.EventType == "run.timeout" {
+		var cancelled bool
+		if err := tx.Raw(`SELECT EXISTS(SELECT 1 FROM run_cancellations WHERE run_id=?)`, run.ID).Scan(&cancelled).Error; err != nil {
 			return err
 		}
-		return tx.Model(&model.Task{}).Where("id = ?", run.TaskID).Update("status", status).Error
-	})
+		if cancelled || run.CancelRequested {
+			rec = interrupted(run.ID, "control.cancelled")
+			rec.Sequence = next
+		}
+	}
+	status, err := transition(run.Status, rec.EventType)
+	if err != nil {
+		return err
+	}
+	if err := tx.Create(&rec).Error; err != nil {
+		return err
+	}
+	if rec.StepID != nil {
+		switch rec.EventType {
+		case "step.started":
+			if err := tx.Exec(`INSERT INTO run_steps(run_id,step_id,status,started_at) VALUES (?,?,'running',?)`, run.ID, *rec.StepID, rec.CreatedAt).Error; err != nil {
+				return err
+			}
+		case "step.completed", "step.failed":
+			if err := tx.Exec(`UPDATE run_steps SET status=?,finished_at=? WHERE run_id=? AND step_id=?`, rec.EventType[5:], rec.CreatedAt, run.ID, *rec.StepID).Error; err != nil {
+				return err
+			}
+		}
+	}
+	if status == run.Status {
+		return nil
+	}
+	changes := map[string]any{"status": status}
+	if status == model.StatusRunning {
+		changes["started_at"] = rec.CreatedAt
+	}
+	if terminal(status) {
+		changes["finished_at"] = rec.CreatedAt
+		changes["worker_id"] = nil
+		changes["lease_until"] = nil
+		if err := tx.Exec(`UPDATE run_steps SET status=?, finished_at=? WHERE run_id=? AND status='running'`, status, rec.CreatedAt, run.ID).Error; err != nil {
+			return err
+		}
+	}
+	if status == model.StatusFailed || status == model.StatusTimeout {
+		var detail struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Payload, &detail); err != nil {
+			return err
+		}
+		changes["error"] = detail.Error
+	}
+	if err := tx.Model(&run).Updates(changes).Error; err != nil {
+		return err
+	}
+	return finishTask(tx, run, status, retry)
 }

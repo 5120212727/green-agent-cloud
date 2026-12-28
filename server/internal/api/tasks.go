@@ -64,7 +64,7 @@ func (s *Server) createTask(c *gin.Context) {
 		}
 		runID := uuid.New()
 		workspace := filepath.Join(s.root, owner.String(), id.String(), runID.String())
-		task = model.Task{ID: uuid.New(), CreatorID: owner, ProjectID: id, Title: req.Title, Branch: req.Branch, Prompt: req.Prompt, Workspace: workspace, Model: req.Model, MaxSteps: req.MaxSteps, Status: model.StatusPending, IdempotencyKey: req.Key}
+		task = model.Task{AttemptCount: 1, ID: uuid.New(), CreatorID: owner, ProjectID: id, Title: req.Title, Branch: req.Branch, Prompt: req.Prompt, Workspace: workspace, Model: req.Model, MaxSteps: req.MaxSteps, Status: model.StatusPending, IdempotencyKey: req.Key}
 		result := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "project_id"}, {Name: "idempotency_key"}}, DoNothing: true}).Create(&task)
 		if result.Error != nil {
 			return result.Error
@@ -80,8 +80,8 @@ func (s *Server) createTask(c *gin.Context) {
 			return tx.Where("task_id = ?", task.ID).Order("created_at ASC").First(&run).Error
 		}
 		created = true
-		run = model.Run{ID: runID, TaskID: task.ID, Status: model.StatusPending, Workspace: workspace, Prompt: req.Prompt, Model: req.Model, MaxSteps: req.MaxSteps}
-		return tx.Create(&run).Error
+		run = model.Run{AttemptCount: 1, ID: runID, TaskID: task.ID, Status: model.StatusPending, Workspace: workspace, Prompt: req.Prompt, Model: req.Model, MaxSteps: req.MaxSteps}
+		return enqueue(tx, run, 0)
 	})
 	if errors.Is(err, errKeyConflict) {
 		c.JSON(409, gin.H{"error": err.Error()})
@@ -94,7 +94,7 @@ func (s *Server) createTask(c *gin.Context) {
 	code := 200
 	if created {
 		code = 201
-		go s.startRun(run)
+
 	}
 	c.JSON(code, gin.H{"task_id": task.ID, "run_id": run.ID})
 }

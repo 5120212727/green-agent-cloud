@@ -1,6 +1,6 @@
 # Green Agent Cloud — Go API 控制面
 
-Go Gin API 负责用户、项目、任务、运行记录和事件账本，并通过 gRPC 调用 Python Agent Runtime。
+Go Gin API 负责用户、项目、任务、运行记录和事件账本，独立 Go Worker 消费 RabbitMQ 消息，通过 gRPC 调用 Python Agent Runtime。
 
 ## 当前能力
 
@@ -11,7 +11,8 @@ Go Gin API 负责用户、项目、任务、运行记录和事件账本，并通
 - `POST /api/v1/projects/{project_id}/tasks` 创建任务和 Run
 - `GET /api/v1/projects/{project_id}/tasks`、`GET /api/v1/tasks/{task_id}` 查询任务
 - `GET /api/v1/tasks/{task_id}/runs` 查询运行记录
-- `GET /api/v1/runs/{run_id}` 查询状态
+- `GET /api/v1/runs/{run_id}` 查询状态、尝试次数与租约
+- `GET /api/v1/runs/{run_id}/steps` 查询步骤和起止时间
 - `GET /api/v1/runs/{run_id}/events?after=N&limit=100` 按序号重放事件。`limit` 范围 1–500，默认 100；`has_more` 为真时将 `next_after` 作为下一页的 `after`。
 - `POST /api/v1/runs/{run_id}/cancel` 取消运行
 - 相同项目中的 `idempotency_key` 重复提交时，若提示词、标题、模型、最大步数和分支（应用默认值后）一致，返回原 Task 和 Run；否则返回 HTTP 409。
@@ -19,19 +20,29 @@ Go Gin API 负责用户、项目、任务、运行记录和事件账本，并通
 
 ## 启动
 
-需要 PostgreSQL 和 Python Runtime gRPC 服务。
+需要 PostgreSQL、RabbitMQ 和 Python Runtime。升级前先排空旧版本正在运行的任务；历史运行不会被自动重新投递。API、Worker 和 Runtime 使用相同的工作区绝对路径，API 与 Worker 指向同一 Runtime。
 
 ```powershell
 $env:DATABASE_URL = "postgres://green:green@localhost:5432/green_agent?sslmode=disable"
+$env:RABBITMQ_URL = "amqp://guest:guest@localhost:5672/"
 $env:RUNTIME_ADDR = "localhost:50051"
 $env:HTTP_ADDR = "127.0.0.1:8080"
 $env:WORKSPACE_ROOT = "./workspaces"
 
-python -m runtime.server
+# 分别在三个终端启动，Go 命令从 server 目录执行，沿用上面的环境变量
+python -m runtime.server  # 在仓库根目录执行
 go run ./cmd/api
+go run ./cmd/worker
 ```
 
 API 启动时执行 `server/internal/db/migrations/*.sql`。迁移版本记录在 `schema_migrations`，首次升级会保留原有 Task、Run 和 Event。没有项目归属的旧任务不会被自动分配给新用户。
+
+## 调度和恢复
+
+1. API 在同一事务创建 Task、Run 和 `run_outbox`，即使消息代理暂时离线也可以提交任务。Worker 通过 `SKIP LOCKED` 扫描到期记录，收到 RabbitMQ 发布确认后才删除记录。持久队列 `green.runs` 只携带 Run ID。
+2. 每个 Worker 一次消费一条，执行结束再确认。PostgreSQL 条件更新负责领取和续租，租期 60 秒，每 20 秒续租。每次事件写入检查归属和有效期，Step、Event 和状态一同提交。重复消息不会再次领取已占用或已结束的 Run。
+3. 每 5 秒扫描过期租约。超时、临时网络故障和 Runtime 标记为可重试的错误分别在 2、10、30 秒后重新调度。每次尝试使用新的 Run ID 和工作区，`attempt_count` 从 1 开始。使用任务的 `/runs` 接口查看全部尝试。取消不重试；不可重试的失败和耗尽重试的任务将最终 Run ID 投递到 `green.runs.dead`。
+4. 这是至少一次投递和按 Run 重启，不是从中间步骤恢复。外部副作用需要工具自身保证幂等。队列和数据库应按部署隔离，多个 Worker 可以共享同一套服务。
 
 ## 任务请求
 
@@ -57,5 +68,7 @@ go vet ./...
 
 # 需要临时 PostgreSQL 时运行集成测试
 $env:TEST_DATABASE_URL = "postgres://postgres:password@127.0.0.1:5432/green_test?sslmode=disable"
-go test ./internal/db ./internal/api -run 'Test(MigrateFromLegacySchema|PhaseTwoFlow)' -v
+# 请使用独立测试库和独立 RabbitMQ 测试环境
+$env:TEST_RABBITMQ_URL = "amqp://guest:guest@localhost:5672/"
+go test ./internal/db ./internal/api -run 'Test(MigrateFromLegacySchema|PhaseTwoFlow|PhaseThree)' -v -count=1
 ```

@@ -14,7 +14,7 @@ import (
 )
 
 // This test creates an isolated schema, seeds the pre-migration GORM shape,
-// then verifies both forward migrations preserve all historical records.
+// then verifies all forward migrations preserve all historical records.
 func TestMigrateFromLegacySchema(t *testing.T) {
 	raw := os.Getenv("TEST_DATABASE_URL")
 	if raw == "" {
@@ -83,7 +83,7 @@ func TestMigrateFromLegacySchema(t *testing.T) {
 	if err := migrated.Table("schema_migrations").Count(&versions).Error; err != nil {
 		t.Fatal(err)
 	}
-	if versions != 2 {
-		t.Fatalf("got %d migration records, want 2", versions)
+	if versions != 3 {
+		t.Fatalf("got %d migration records, want 3", versions)
 	}
 }

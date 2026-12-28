@@ -1,0 +1,173 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/5120212727/green-agent-cloud/server/internal/db"
+	"github.com/5120212727/green-agent-cloud/server/internal/model"
+	"github.com/5120212727/green-agent-cloud/server/internal/queue"
+	"github.com/google/uuid"
+	amqp "github.com/rabbitmq/amqp091-go"
+	"gorm.io/gorm"
+)
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newJob(t *testing.T) (*Server, model.Run) {
+	t.Helper()
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	store, err := db.Open(url)
+	check(t, err)
+	pool, err := store.DB()
+	check(t, err)
+	t.Cleanup(func() { pool.Close() })
+	user := model.User{ID: uuid.New(), Username: "worker", Email: uuid.NewString() + "@example.com"}
+	project := model.Project{ID: uuid.New(), OwnerID: user.ID, Name: "worker"}
+	task := model.Task{ID: uuid.New(), CreatorID: user.ID, ProjectID: project.ID, AttemptCount: 1, Status: model.StatusPending, Prompt: "test"}
+	run := model.Run{ID: uuid.New(), TaskID: task.ID, AttemptCount: 1, Status: model.StatusPending, Prompt: task.Prompt}
+	root := t.TempDir()
+	run.Workspace = filepath.Join(root, run.ID.String())
+	check(t, store.Transaction(func(tx *gorm.DB) error {
+		for _, v := range []any{&user, &project, &task} {
+			if err := tx.Create(v).Error; err != nil {
+				return err
+			}
+		}
+		return enqueue(tx, run, 0)
+	}))
+	return New(store, fakeRuntime{}, slog.Default(), root), run
+}
+
+func TestPhaseThreeRecovery(t *testing.T) {
+	s, initial := newJob(t)
+	ctx := t.Context()
+	run, err := s.claim(ctx, initial.ID, "old")
+	check(t, err)
+	if run.ID != initial.ID || run.LeaseUntil == nil {
+		t.Fatal("not leased")
+	}
+	other, err := s.claim(ctx, run.ID, "other")
+	check(t, err)
+	if other.ID != uuid.Nil {
+		t.Fatal("duplicate claim")
+	}
+	check(t, s.renew(ctx, run))
+	for i, kind := range []string{"run.created", "run.started", "step.started"} {
+		event := interrupted(run.ID, kind)
+		event.Sequence = int64(i + 1)
+		if i == 2 {
+			step := "step-one"
+			event.StepID = &step
+		}
+		check(t, s.record(ctx, "old", event, false))
+	}
+	check(t, s.db.Exec(`UPDATE runs SET lease_until=now()-interval '1 second' WHERE id=?`, run.ID).Error)
+	if !errors.Is(s.renew(ctx, run), errLeaseLost) {
+		t.Fatal("renewed expired lease")
+	}
+	if !errors.Is(s.record(ctx, "old", interrupted(run.ID, "run.completed"), false), errLeaseLost) {
+		t.Fatal("accepted stale event")
+	}
+	check(t, s.RecoverExpired(ctx))
+	check(t, s.RecoverExpired(ctx))
+	var step string
+	check(t, s.db.Raw("SELECT status FROM run_steps WHERE run_id=?", run.ID).Scan(&step).Error)
+	if step != "timeout" {
+		t.Fatal(step)
+	}
+	var all []model.Run
+	check(t, s.db.Where("task_id=?", run.TaskID).Order("attempt_count").Find(&all).Error)
+	if len(all) != 2 || all[0].Status != model.StatusTimeout || all[1].Workspace == initial.Workspace || all[1].AttemptCount != 2 {
+		t.Fatal(all)
+	}
+	check(t, s.db.Exec("UPDATE run_outbox SET available_at=now() WHERE run_id=?", all[1].ID).Error)
+	check(t, s.ProcessRun(ctx, all[1].ID, "new"))
+	check(t, s.ProcessRun(ctx, all[1].ID, "duplicate"))
+	var task model.Task
+	check(t, s.db.First(&task, "id=?", run.TaskID).Error)
+	if task.Status != model.StatusCompleted || task.AttemptCount != 2 {
+		t.Fatal(task)
+	}
+}
+
+func TestPhaseThreeBroker(t *testing.T) {
+	url := os.Getenv("TEST_RABBITMQ_URL")
+	if url == "" {
+		t.Skip("requires disposable RabbitMQ")
+	}
+	s, initial := newJob(t)
+	conn, err := amqp.Dial(url)
+	check(t, err)
+	defer conn.Close()
+	ch, err := conn.Channel()
+	check(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	finished := make(chan struct{})
+	var serveErr error
+	attempts := make(chan model.Run, 4)
+	go func() {
+		defer close(finished)
+		serveErr = queue.Serve(ctx, url, s.db, func(ctx context.Context, id uuid.UUID) error {
+			run, err := s.claim(ctx, id, "worker")
+			if err != nil || run.ID == uuid.Nil {
+				return err
+			}
+			if run.TaskID != initial.TaskID {
+				return errors.New("unexpected task in test queue")
+			}
+			if err := s.record(ctx, "worker", interrupted(id, "control.failed"), true); err != nil {
+				return err
+			}
+			attempts <- run
+			return nil
+		})
+	}()
+	defer func() { cancel(); <-finished }()
+	for attempt, delay := range []int{2, 10, 30, 0} {
+		select {
+		case run := <-attempts:
+			if run.AttemptCount != attempt+1 {
+				t.Fatal(run)
+			}
+			if delay == 0 {
+				for ctx.Err() == nil {
+					msg, ok, err := ch.Get(queue.Dead, true)
+					check(t, err)
+					if ok {
+						if string(msg.Body) != run.ID.String() {
+							t.Fatal("wrong dead letter")
+						}
+						return
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+				t.Fatal("missing dead letter")
+			}
+			var seconds float64
+			check(t, s.db.Raw(`SELECT extract(epoch FROM o.available_at-r.created_at) FROM run_outbox o JOIN runs r ON o.run_id=r.id WHERE r.task_id=? AND r.attempt_count=?`, run.TaskID, attempt+2).Scan(&seconds).Error)
+			if seconds < float64(delay)-1 || seconds > float64(delay)+1 {
+				t.Fatalf("backoff got %f expected %d", seconds, delay)
+			}
+			// Advance the due time without making the suite wait 42 seconds.
+			check(t, s.db.Exec(`UPDATE run_outbox SET available_at=now() WHERE run_id IN (SELECT id FROM runs WHERE task_id=?)`, run.TaskID).Error)
+		case <-finished:
+			t.Fatal(serveErr)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}

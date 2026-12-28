@@ -40,6 +40,12 @@ jobs:
   go:
     runs-on: ubuntu-latest
     services:
+      rabbitmq:
+        image: rabbitmq:3-management
+        ports: ["5672:5672"]
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 5s --health-timeout 5s --health-retries 15
       postgres:
         image: postgres:16
         env:
@@ -62,7 +68,8 @@ jobs:
         run: go test ./... -count=1
       - name: Go vet
         run: go vet ./...
-      - name: PostgreSQL integration tests
+      - name: PostgreSQL and RabbitMQ integration tests
         env:
+          TEST_RABBITMQ_URL: amqp://guest:guest@127.0.0.1:5672/
           TEST_DATABASE_URL: postgres://postgres:test@127.0.0.1:5432/green_test?sslmode=disable
-        run: go test ./internal/db ./internal/api -run 'Test(MigrateFromLegacySchema|PhaseTwoFlow)' -count=1
+        run: go test ./internal/db ./internal/api -run 'Test(MigrateFromLegacySchema|PhaseTwoFlow|PhaseThree)' -count=1

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	pb "github.com/5120212727/green-agent-cloud/server/gen/agentruntime/v1"
 	"github.com/5120212727/green-agent-cloud/server/internal/model"
 	rt "github.com/5120212727/green-agent-cloud/server/internal/runtime"
@@ -11,6 +12,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -158,5 +160,24 @@ func TestPhaseThreeLateCancelPreservesCompletion(t *testing.T) {
 	check(t, s.db.Raw(`SELECT payload->>'text' FROM run_events WHERE id=? AND event_type='run.completed'`, result.ID).Scan(&text).Error)
 	if task.Status != model.StatusCompleted || text != "done" {
 		t.Fatal(task, text)
+	}
+}
+
+func TestPhaseThreeAdmissionSerialization(t *testing.T) {
+	s, run := newJob(t)
+	name := "renew_" + strings.ReplaceAll(run.ID.String(), "-", "")
+	check(t, s.db.Exec("CREATE SEQUENCE "+name).Error)
+	defer s.db.Exec("DROP SEQUENCE " + name)
+	check(t, s.db.Exec(fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ IF nextval('%s')=1 THEN RAISE EXCEPTION 'once' USING ERRCODE='40001'; END IF; RETURN NEW; END $$`, name, name)).Error)
+	defer s.db.Exec("DROP FUNCTION " + name + "() CASCADE")
+	check(t, s.db.Exec(fmt.Sprintf(`CREATE TRIGGER %s BEFORE UPDATE OF lease_until ON runs FOR EACH ROW WHEN (NEW.id='%s' AND OLD.worker_id IS NOT NULL AND NEW.lease_until IS NOT NULL) EXECUTE FUNCTION %s()`, name, run.ID, name)).Error)
+	check(t, s.ProcessRun(t.Context(), run.ID, "worker"))
+	var task model.Task
+	check(t, s.db.First(&task, "id=?", run.TaskID).Error)
+	var writes int
+	check(t, s.db.Raw("SELECT last_value FROM "+name).Scan(&writes).Error)
+	if task.Status != model.StatusCompleted || task.AttemptCount != 1 || writes != 2 {
+		t.Fatal(task, writes)
 	}
 }

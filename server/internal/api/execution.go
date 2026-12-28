@@ -56,10 +56,17 @@ func (s *Server) startRun(ctx context.Context, run model.Run) error {
 		source, code = "runtime", "EXECUTION_FAILED"
 		admit := func() error {
 			var requested bool
-			if err := s.renew(ctx, run); err != nil {
-				return err
-			}
-			if err := s.db.WithContext(ctx).Raw(`SELECT cancel_requested FROM tasks WHERE id=?`, run.TaskID).Scan(&requested).Error; err != nil {
+			err := s.retryDatabase(ctx, run.ID, func() error {
+				if err := s.renew(ctx, run); err != nil {
+					return err
+				}
+				return s.db.WithContext(ctx).Raw(`SELECT cancel_requested FROM tasks WHERE id=?`, run.TaskID).Scan(&requested).Error
+			})
+			if err != nil {
+				source, code = "postgres", "ADMISSION_FAILED"
+				if errors.Is(err, errLeaseLost) {
+					source, code = "worker", "LEASE_LOST"
+				}
 				return err
 			}
 			if requested {
@@ -111,7 +118,7 @@ func (s *Server) startRun(ctx context.Context, run model.Run) error {
 	if source == "postgres" {
 		category, transient = databaseFailure(err)
 		// Exhausting event retries is not permission to replay tool side effects.
-		retry = false
+		retry = code == "ADMISSION_FAILED" && transient
 	} else if source == "runtime" {
 		category = status.Code(err).String()
 		if errors.Is(err, io.EOF) {
@@ -209,17 +216,21 @@ func databaseFailure(err error) (string, bool) {
 }
 
 func (s *Server) record(ctx context.Context, worker string, rec model.RunEvent, retry bool) error {
+	return s.retryDatabase(ctx, rec.RunID, func() error { return s.recordOnce(ctx, worker, rec, retry) })
+}
+
+func (s *Server) retryDatabase(ctx context.Context, id uuid.UUID, operation func() error) error {
 	// Both SQL states guarantee the previous transaction was aborted.
 	// Never blindly replay an ambiguous connection/commit failure.
 	for attempt := 0; ; attempt++ {
-		err := s.recordOnce(ctx, worker, rec, retry)
+		err := operation()
 		if err == nil {
 			return nil
 		}
 		if _, transient := databaseFailure(err); !transient || attempt >= 2 {
 			return err
 		}
-		s.log.Warn("retrying event transaction", "run_id", rec.RunID, "event_id", rec.ID, "error", err)
+		s.log.Warn("retrying database operation", "run_id", id, "error", err)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

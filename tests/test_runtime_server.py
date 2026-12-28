@@ -375,6 +375,54 @@ class TestAgentRuntimeService:
             assert stream.code() == grpc.StatusCode.INVALID_ARGUMENT
             assert not calls
 
+    @pytest.mark.parametrize("cancel", [True, False])
+    def test_stalled_confirmation_releases_capacity(
+        self, channel, service, monkeypatch, cancel
+    ):
+        import threading
+        from runtime.server import service as module
+
+        monkeypatch.setattr(module, "HANDSHAKE_TIMEOUT", 5 if cancel else 0.4)
+        unblock = threading.Event()
+
+        def requests(name):
+            yield pb.RunRequest(run_id=name)
+            unblock.wait(6)
+
+        stub = pbgrpc.AgentRuntimeStub(channel)
+        streams = [
+            stub.ExecuteGuarded(requests(name), timeout=4)
+            for name in ("a", "b")
+        ]
+        try:
+            for stream in streams:
+                assert "registered" in dict(stream.initial_metadata())
+            if cancel:
+                for name in ("a", "b"):
+                    assert stub.CancelRun(
+                        pb.CancelRunRequest(run_id=name), timeout=1
+                    ).accepted
+            for stream in streams:
+                assert stream.code() == (
+                    grpc.StatusCode.CANCELLED
+                    if cancel
+                    else grpc.StatusCode.DEADLINE_EXCEEDED
+                )
+            assert not service._cancels
+            monkeypatch.setattr(
+                service,
+                "_get_provider",
+                lambda _: FakeProvider([reply(FakeMessage("ok"))]),
+            )
+            assert (
+                list(stub.ExecuteRun(pb.RunRequest(run_id="next"), timeout=2))[
+                    -1
+                ].event_type
+                == "run.completed"
+            )
+        finally:
+            unblock.set()
+
     def test_guarded_registration(self, channel, service, monkeypatch):
         import threading
 

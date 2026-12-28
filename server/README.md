@@ -54,7 +54,7 @@ API 启动时执行 `server/internal/db/migrations/*.sql`。迁移版本记录�
 
 - `accepted=true` 代表取消意图已持久化，最终结果以 Run 终态为准。Worker 每秒检查一次取消意图，通知失败会再次尝试。工具已在执行时继续接收其结果；若 Runtime 已完成，保留 `run.completed` 和原始结果。
 - 启动及每次工具准入均复核租约与取消标记，明确回滚的瞬态数据库错误按上述退避规则重试。Runtime 等待每条确认最多 8 秒。Worker 提交 `tool.called` 后才允许该工具执行。
-- 一旦记录 `tool.called`，后续失败或租约过期均不再自动重跑，即使工具已有结果。控制面无法确认执行结果时，Run 标记 `failed`，事件包含 `EXECUTION_UNCERTAIN` 并进入死信队列。人工核对调用记录、外部系统和工作区后再决定是否重新提交任务。没有跨 Run 的工具幂等保证。
+- 一旦记录 `tool.called`，后续失败或租约过期均不再自动重跑，即使工具已有结果。控制面无法确认执行结果时，Run 标记 `failed`，事件包含 `EXECUTION_UNCERTAIN` 并进入死信队列。即使用户已经申请取消，也会保留该失败事件和死信，`cancel_requested=true` 仅作为审计记录。人工核对调用记录、外部系统和工作区后再决定是否重新提交任务。没有跨 Run 的工具幂等保证。
 - 模型及 Runtime 失败事件只公开预定义分类和重试标记；可通过 Run ID、事件 ID 关联内部日志。
 
 ## 任务请求

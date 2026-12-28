@@ -64,7 +64,8 @@ func TestPhaseThreeEventPersistence(t *testing.T) {
 
 type toolRuntime struct {
 	fakeRuntime
-	calls int
+	calls     int
+	afterTool func()
 }
 
 func (r *toolRuntime) ExecuteRun(ctx context.Context, req *pb.RunRequest, admit func() error, emit func(*pb.RunEvent) error) error {
@@ -74,6 +75,12 @@ func (r *toolRuntime) ExecuteRun(ctx context.Context, req *pb.RunRequest, admit 
 	for i, kind := range []string{"run.created", "run.started", "tool.called", "tool.completed", "run.completed"} {
 		if kind == "tool.completed" {
 			r.calls++
+			if r.afterTool != nil {
+				r.afterTool()
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 		}
 		if err := emit(&pb.RunEvent{EventId: uuid.NewString(), RunId: req.RunId, Sequence: int64(i + 1), EventType: kind, Payload: []byte(`{}`), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}); err != nil {
 			return err
@@ -126,5 +133,63 @@ func TestPhaseThreeRuntimeFailureRedacted(t *testing.T) {
 	check(t, s.db.Raw(`SELECT r.error || e.payload::text FROM runs r JOIN run_events e ON r.id=e.run_id WHERE r.id=?`, run.ID).Scan(&stored).Error)
 	if strings.Contains(stored, "private") || !strings.Contains(stored, "RUNTIME_FAILED") {
 		t.Fatal(stored)
+	}
+}
+
+func TestPhaseThreeCancelUncertainTool(t *testing.T) {
+	for _, scenario := range []string{"worker_lost", "result_write_failed", "legacy_cancel"} {
+		t.Run(scenario, func(t *testing.T) {
+			s, run := newJob(t)
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			rt := &toolRuntime{afterTool: func() {
+				accepted, err := s.cancelAttempt(ctx, run.TaskID, uuid.Nil)
+				check(t, err)
+				if !accepted {
+					t.Fatal("cancel not persisted")
+				}
+				if scenario == "legacy_cancel" {
+					check(t, s.db.Exec(`UPDATE runs SET cancel_requested=true WHERE id=?`, run.ID).Error)
+				}
+				if scenario != "result_write_failed" {
+					stop()
+				}
+			}}
+			s.rt = rt
+			// Simulate the original delivery having already left the outbox.
+			check(t, s.db.Exec(`DELETE FROM run_outbox WHERE run_id=?`, run.ID).Error)
+			if scenario == "result_write_failed" {
+				name := "lost_" + strings.ReplaceAll(run.ID.String(), "-", "")
+				check(t, s.db.Exec("CREATE SEQUENCE "+name).Error)
+				defer s.db.Exec("DROP SEQUENCE " + name)
+				check(t, s.db.Exec(fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ PERFORM nextval('%s'); RAISE EXCEPTION 'result lost' USING ERRCODE='40001'; END $$`, name, name)).Error)
+				defer s.db.Exec("DROP FUNCTION " + name + "() CASCADE")
+				check(t, s.db.Exec(fmt.Sprintf(`CREATE TRIGGER %s BEFORE INSERT ON run_events FOR EACH ROW WHEN (NEW.run_id='%s' AND NEW.event_type='tool.completed') EXECUTE FUNCTION %s()`, name, run.ID, name)).Error)
+				check(t, s.ProcessRun(ctx, run.ID, "worker"))
+				var writes int
+				check(t, s.db.Raw("SELECT last_value FROM "+name).Scan(&writes).Error)
+				if writes != 3 {
+					t.Fatal(writes)
+				}
+			} else {
+				if err := s.ProcessRun(ctx, run.ID, "worker"); err != context.Canceled {
+					t.Fatal(err)
+				}
+				check(t, s.db.Exec(`UPDATE runs SET lease_until=now() WHERE id=?`, run.ID).Error)
+			}
+			check(t, s.RecoverExpired(t.Context()))
+			check(t, s.ProcessRun(t.Context(), run.ID, "duplicate"))
+			var valid bool
+			check(t, s.db.Raw(`SELECT t.cancel_requested AND r.cancel_requested AND t.status='failed' AND r.status='failed'
+ AND (SELECT count(*) FROM runs WHERE task_id=t.id)=1
+ AND (SELECT count(*) FROM run_outbox WHERE run_id=r.id AND dead)=1
+ AND (SELECT count(*) FROM run_events WHERE run_id=r.id)=4
+ AND EXISTS(SELECT FROM run_events WHERE run_id=r.id AND sequence=4 AND event_type='control.failed' AND payload->>'error_code'='EXECUTION_UNCERTAIN' AND payload->>'retryable'='false')
+ FROM runs r JOIN tasks t ON r.task_id=t.id WHERE r.id=?`, run.ID).Scan(&valid).Error)
+			if !valid || rt.calls != 1 {
+				t.Fatalf("missing uncertainty, audit or dead letter; calls=%d", rt.calls)
+			}
+		})
 	}
 }

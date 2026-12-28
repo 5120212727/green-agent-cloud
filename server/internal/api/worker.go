@@ -34,7 +34,9 @@ func finishTask(tx *gorm.DB, run model.Run, status model.RunStatus, retry bool) 
 			changes["attempt_count"] = next.AttemptCount
 			changes["status"] = model.StatusPending
 			changes["workspace"] = next.Workspace
-		} else if !run.CancelRequested {
+		} else {
+			// commitEvent has resolved ordinary cancellations. Uncertain
+			// executions still require review even when cancellation was requested.
 			if err := tx.Exec(`INSERT INTO run_outbox(run_id,dead) VALUES (?,true)`, run.ID).Error; err != nil {
 				return err
 			}
@@ -127,11 +129,8 @@ func (s *Server) RecoverExpired(ctx context.Context) error {
 			return err
 		}
 		for _, run := range expired {
-			kind := "control.timeout"
-			if run.CancelRequested {
-				kind = "control.cancelled"
-			}
-			if err := commitEvent(tx, run, interrupted(run.ID, kind), true); err != nil {
+			// Classify tool exposure before applying either cancellation flag.
+			if err := commitEvent(tx, run, interrupted(run.ID, "control.timeout"), true); err != nil {
 				return err
 			}
 		}

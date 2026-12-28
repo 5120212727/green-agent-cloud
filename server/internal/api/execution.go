@@ -308,6 +308,7 @@ func commitEvent(tx *gorm.DB, run model.Run, rec model.RunEvent, retry bool) err
 	if err != nil {
 		return err
 	}
+	executionUncertain := false
 	// No cross-attempt idempotency contract exists for tools. Even a
 	// completed call may have effects which a fresh Agent would repeat.
 	if status == model.StatusTimeout || status == model.StatusFailed {
@@ -318,6 +319,7 @@ func commitEvent(tx *gorm.DB, run model.Run, rec model.RunEvent, retry bool) err
 		if exposed {
 			retry = false
 			if rec.EventType == "control.timeout" || rec.EventType == "control.failed" {
+				executionUncertain = true
 				status = model.StatusFailed
 				rec.EventType = "control.failed"
 				rec.Payload = json.RawMessage(`{"error":"Tool execution requires review before replay","error_code":"EXECUTION_UNCERTAIN","error_type":"execution_uncertain","retryable":false,"source":"worker"}`)
@@ -336,7 +338,9 @@ func commitEvent(tx *gorm.DB, run model.Run, rec model.RunEvent, retry bool) err
 		if err := tx.Raw(`SELECT cancel_requested FROM tasks WHERE id=? FOR UPDATE`, run.TaskID).Scan(&requested).Error; err != nil {
 			return err
 		}
-		if requested || run.CancelRequested {
+		// Cancellation is audit information, not proof that a tool did nothing.
+		run.CancelRequested = requested || run.CancelRequested
+		if run.CancelRequested && !executionUncertain {
 			status = model.StatusCancelled
 			if err := tx.Exec(`UPDATE run_events SET event_type='control.cancelled',payload='{}',step_id=NULL WHERE id=?`, rec.ID).Error; err != nil {
 				return err
@@ -363,7 +367,7 @@ func commitEvent(tx *gorm.DB, run model.Run, rec model.RunEvent, retry bool) err
 		changes["started_at"] = rec.CreatedAt
 	}
 	if terminal(status) {
-		if status == model.StatusCancelled {
+		if status == model.StatusCancelled || run.CancelRequested {
 			changes["cancel_requested"] = true
 		}
 		changes["finished_at"] = rec.CreatedAt

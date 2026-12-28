@@ -39,7 +39,7 @@ def _receive(
     context: grpc.ServicerContext,
     cancelled: threading.Event | None = None,
 ) -> pb.RunRequest:
-    """A sync gRPC iterator has no timed read. Aborting the RPC unblocks its reader."""
+    """Abort the RPC to unblock its synchronous iterator on timeout."""
     ready = threading.Event()
     message = None
 

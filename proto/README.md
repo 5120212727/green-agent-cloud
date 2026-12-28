@@ -20,9 +20,13 @@ The control plane is the gRPC **client**; the Python Runtime is the gRPC
 **server** exposing the `AgentRuntime` service.
 
 The Worker sends a RunRequest and waits for `registered=<run_id>` in
-initial metadata. Only after renewing the lease and checking the task cancellation
-flag does it send a second RunRequest containing just the same run ID and close
-its send side. The Runtime registers cancellation before sending metadata and
+initial metadata, along with `tool-ack=v1`. Only after renewing the lease and checking the task cancellation
+flag does it send a second RunRequest containing just the same run ID and keep
+its send side open. For each `tool.called`, it must commit the event, renew the
+lease, recheck cancellation and send a RunRequest with `run_id` and the exact
+`tool_event_id` before the tool can execute. Each guarded read has an 8 second
+limit; stalled confirmation is interrupted by cancellation. Workers reject
+servers without tool acknowledgement support. The Runtime registers cancellation before sending metadata and
 starts no Agent without confirmation. Deploy the new Runtime before upgrading
 Workers; `ExecuteRun` remains available for direct clients only. The API and
 Worker must address the same Runtime instance for cancellation of active runs.

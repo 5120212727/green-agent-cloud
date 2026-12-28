@@ -111,3 +111,20 @@ func TestPhaseThreeUncertainToolRecovery(t *testing.T) {
 		t.Fatal(history, code, rt.calls)
 	}
 }
+
+func TestPhaseThreeRuntimeFailureRedacted(t *testing.T) {
+	s, run := newJob(t)
+	_, err := s.claim(t.Context(), run.ID, "worker")
+	check(t, err)
+	rec, err := decodeEvent(run.ID, &pb.RunEvent{EventId: uuid.NewString(), RunId: run.ID.String(), Sequence: 1, EventType: "run.failed", Payload: []byte(`{"error":"provider-private-sentinel","error_type":"private-error","detail":"private-trace","retryable":true}`), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)})
+	check(t, err)
+	if !retryEvent(rec) {
+		t.Fatal("lost retry flag")
+	}
+	check(t, s.record(t.Context(), "worker", rec, false))
+	var stored string
+	check(t, s.db.Raw(`SELECT r.error || e.payload::text FROM runs r JOIN run_events e ON r.id=e.run_id WHERE r.id=?`, run.ID).Scan(&stored).Error)
+	if strings.Contains(stored, "private") || !strings.Contains(stored, "RUNTIME_FAILED") {
+		t.Fatal(stored)
+	}
+}

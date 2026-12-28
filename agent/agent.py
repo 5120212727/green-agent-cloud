@@ -324,7 +324,8 @@ def run_agent(
                 ledger.emit(
                     EventType.RUN_FAILED,
                     {
-                        "error": str(error),
+                        "error": "Model request failed",
+                        "error_code": "MODEL_REQUEST_FAILED",
                         "error_type": type(error).__name__,
                         "retryable": is_retryable(error)
                         or isinstance(error, (TimeoutError, ConnectionError))

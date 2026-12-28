@@ -41,16 +41,21 @@ API 启动时执行 `server/internal/db/migrations/*.sql`。迁移版本记录�
 
 1. API 在同一事务创建 Task、Run 和 `run_outbox`，即使消息代理暂时离线也可以提交任务。Worker 通过 `SKIP LOCKED` 扫描到期记录，收到 RabbitMQ 发布确认后才删除记录。持久队列 `green.runs` 只携带 Run ID。
 2. 每个 Worker 一次消费一条，执行结束再确认。PostgreSQL 条件更新负责领取和续租，租期 60 秒，每 20 秒续租。每次事件写入检查归属和有效期，Step、Event 和状态一同提交。重复消息不会再次领取已占用或已结束的 Run。
-3. 每 5 秒扫描过期租约。超时、临时网络故障和 Runtime 标记为可重试的错误分别在 2、10、30 秒后重新调度。每次尝试使用新的 Run ID 和工作区，`attempt_count` 从 1 开始。使用任务的 `/runs` 接口查看全部尝试。取消不重试；不可重试的失败和耗尽重试的任务将最终 Run ID 投递到 `green.runs.dead`。
+3. 每 5 秒扫描过期租约。尚未记录工具调用时，超时、临时网络故障和 Runtime 标记为可重试的错误分别在 2、10、30 秒后重新调度。每次尝试使用新的 Run ID 和工作区，`attempt_count` 从 1 开始。使用任务的 `/runs` 接口查看全部尝试。取消不重试；不可重试的失败和耗尽重试的任务将最终 Run ID 投递到 `green.runs.dead`。
 4. 这是至少一次投递和按 Run 重启，不是从中间步骤恢复。外部副作用需要工具自身保证幂等。队列和数据库应按部署隔离，多个 Worker 可以共享同一套服务。
 
 ## 取消与故障处理
 
-升级时先停旧 Worker，部署支持 `ExecuteGuarded` 的 Python Runtime，运行数据库迁移 `004_task_cancel.sql` 并更新 API，再启动新 Worker。API 与 Worker 需要连接同一个 Runtime 实例，运行中的取消标记保存在该实例内存中。
+升级时先停旧 Worker，部署支持 `ExecuteGuarded` 和 `tool-ack=v1` 的 Python Runtime，运行数据库迁移 `004_task_cancel.sql` 并更新 API，再启动新 Worker。API 与 Worker 需要连接同一个 Runtime 实例，运行中的取消标记保存在该实例内存中。
 
 - 取消意图保存在 Task 上。恢复事务在创建重试前锁定 Task，取消请求也在该锁内定位当前尝试。对于已领取的任务，Runtime 注册后等待 Worker 复核租约和取消标记才启动。已经进入执行的工具仍按协作式取消处理，不能撤销已发生的副作用。
 - Outbox 发布与消费分别持有 RabbitMQ 连接，任一连接失败后独立等待 2 秒重连。发布超时不会取消正在执行的任务。
 - 对 `40001` 和 `40P01`，Worker 分别等待 25、50 毫秒后重试同一事件事务，最多共 3 次。`control.failed` 中的 `retryable` 表示错误是否为瞬态，`attempt` 表示 Run 尝试次数。事件写入重试耗尽后不自动重跑 Agent。详细错误仅写入服务日志。
+
+- `accepted=true` 代表取消意图已持久化，最终结果以 Run 终态为准。Worker 每秒检查一次取消意图，通知失败会再次尝试。工具已在执行时继续接收其结果；若 Runtime 已完成，保留 `run.completed` 和原始结果。
+- 启动及每次工具准入均复核租约与取消标记，明确回滚的瞬态数据库错误按上述退避规则重试。Runtime 等待每条确认最多 8 秒。Worker 提交 `tool.called` 后才允许该工具执行。
+- 一旦记录 `tool.called`，后续失败或租约过期均不再自动重跑，即使工具已有结果。控制面无法确认执行结果时，Run 标记 `failed`，事件包含 `EXECUTION_UNCERTAIN` 并进入死信队列。人工核对调用记录、外部系统和工作区后再决定是否重新提交任务。没有跨 Run 的工具幂等保证。
+- 模型及 Runtime 失败事件只公开预定义分类和重试标记；可通过 Run ID、事件 ID 关联内部日志。
 
 ## 任务请求
 

@@ -101,13 +101,27 @@ def _event_to_proto(event: AgentEvent) -> pb.RunEvent:
     The field names and semantics match ``AgentEvent.to_dict()`` exactly (see
     the proto contract); ``payload`` is the JSON object serialized to bytes.
     """
+    payload = event.payload
+    if event.event_type in {EventType.RUN_FAILED, EventType.STEP_FAILED}:
+        model_failure = payload.get("error_code") == "MODEL_REQUEST_FAILED"
+        payload = {
+            "error": "Model request failed"
+            if model_failure
+            else "Runtime execution failed",
+            "error_code": "MODEL_REQUEST_FAILED"
+            if model_failure
+            else "RUNTIME_FAILED",
+            "error_type": "model_error" if model_failure else "runtime_error",
+            "source": "runtime",
+            "retryable": payload.get("retryable") is True,
+        }
     return pb.RunEvent(
         event_id=event.id,
         run_id=event.run_id,
         sequence=event.sequence,
         event_type=event.event_type.value,
         step_id=event.step_id or "",
-        payload=json.dumps(event.payload, ensure_ascii=False).encode("utf-8"),
+        payload=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         created_at=event.created_at,
     )
 
@@ -187,8 +201,6 @@ def execute(
                 event_type=EventType.RUN_CANCELLED,
             )
         except BaseException as error:
-            if not isinstance(error, AgentError):
-                log.exception("run %s crashed", run_id)
             if sink.last_event is None or sink.last_event.event_type not in {
                 EventType.RUN_COMPLETED,
                 EventType.RUN_FAILED,
@@ -199,9 +211,15 @@ def execute(
                     sequence=sink.last_sequence + 1,
                     event_type=EventType.RUN_FAILED,
                     payload={
-                        "error": str(error),
-                        "error_type": type(error).__name__,
+                        "error": "Runtime execution failed",
                     },
+                )
+            if not isinstance(error, AgentError):
+                failed = tail or sink.last_event
+                log.exception(
+                    "run %s event %s crashed",
+                    run_id,
+                    failed.id if failed else "unknown",
                 )
         finally:
             if tail is not None:

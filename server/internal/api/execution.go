@@ -156,6 +156,25 @@ func decodeEvent(id uuid.UUID, ev *pb.RunEvent) (model.RunEvent, error) {
 		return model.RunEvent{}, err
 	}
 	rec := model.RunEvent{ID: eventID, RunID: id, Sequence: ev.Sequence, EventType: ev.EventType, CreatedAt: created, Payload: ev.Payload}
+	// Only allow public classifications across the Runtime boundary. Raw
+	// provider errors must never reach run_events or runs.error.
+	switch ev.EventType {
+	case "run.failed", "step.failed", "run.timeout":
+		var failure struct {
+			Code      string `json:"error_code"`
+			Retryable bool   `json:"retryable"`
+		}
+		if err := json.Unmarshal(ev.Payload, &failure); err != nil {
+			return model.RunEvent{}, err
+		}
+		code, category, message := "RUNTIME_FAILED", "runtime_error", "Runtime execution failed"
+		if ev.EventType == "run.timeout" {
+			code, category, message = "RUNTIME_TIMEOUT", "timeout", "Runtime timed out"
+		} else if failure.Code == "MODEL_REQUEST_FAILED" {
+			code, category, message = "MODEL_REQUEST_FAILED", "model_error", "Model request failed"
+		}
+		rec.Payload, _ = json.Marshal(map[string]any{"error": message, "error_code": code, "error_type": category, "source": "runtime", "retryable": failure.Retryable})
+	}
 	if ev.StepId != "" {
 		rec.StepID = &ev.StepId
 	}

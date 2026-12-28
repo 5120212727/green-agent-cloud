@@ -283,7 +283,7 @@ class TestExecuteBridge:
             model = "boom"
 
             def respond(self, messages: Any, tools: Any = None) -> Any:
-                raise RuntimeError("boom")
+                raise RuntimeError("provider-private-sentinel")
 
         events = list(
             execute(
@@ -298,6 +298,14 @@ class TestExecuteBridge:
             )
         )
         assert events[-1].event_type == "run.failed"
+        assert all(
+            b"provider-private-sentinel" not in event.payload
+            for event in events
+        )
+        assert (
+            json.loads(events[-1].payload)["error_code"]
+            == "MODEL_REQUEST_FAILED"
+        )
 
 
 def test_stream_capacity_config(monkeypatch):
@@ -345,6 +353,7 @@ class TestAgentRuntimeService:
         self, channel, service, monkeypatch, valid
     ):
         import queue
+
         from runtime.server import runner
 
         calls = []
@@ -380,6 +389,7 @@ class TestAgentRuntimeService:
         self, channel, service, monkeypatch, cancel
     ):
         import threading
+
         from runtime.server import service as module
 
         monkeypatch.setattr(module, "HANDSHAKE_TIMEOUT", 5 if cancel else 0.4)

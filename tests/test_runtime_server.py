@@ -192,6 +192,55 @@ class TestExecuteBridge:
         assert [e.sequence for e in events] == list(range(2, len(events) + 2))
         assert not provider.calls
 
+    def test_cancel_flushes_blocked_tool_result(self, monkeypatch):
+        import threading
+
+        from runtime.server import runner
+
+        monkeypatch.setattr(runner, "EVENT_BUFFER_SIZE", 1)
+        cancel = threading.Event()
+        executed = threading.Event()
+        calls = []
+
+        def effect(args):
+            calls.append(args)
+            executed.set()
+            return "saved"
+
+        batch = [tool_call(k, "save", {}) for k in ("first", "second")]
+        stream = execute(
+            run_id="flush",
+            task_id="",
+            workspace=".",
+            prompt="go",
+            model="fake",
+            max_steps=1,
+            stop=cancel.is_set,
+            provider=FakeProvider([reply(FakeMessage(None, batch))]),
+            registry={"save": make_tool("save", effect)},
+        )
+        events = [next(stream) for _ in range(3)]
+        assert events[-1].event_type == "step.started"
+        assert executed.wait(2)  # tool.called now occupies the only slot.
+        worker = next(
+            t for t in threading.enumerate() if t.name == "agent-run-flush"
+        )
+        cancel.set()
+        worker.join(2)
+        assert not worker.is_alive()
+        events.extend(stream)
+        assert calls == [{}]
+        assert [e.sequence for e in events] == list(range(1, 7))
+        assert [e.event_type for e in events[3:]] == [
+            "tool.called",
+            "tool.completed",
+            "run.cancelled",
+        ]
+        assert events[3].step_id == events[4].step_id
+        result = json.loads(events[4].payload)
+        assert result["call_id"] == "first"
+        assert result["preview"] == "saved"
+
     def test_crash_synthesizes_run_failed(self) -> None:
         class Boom:
             model = "boom"

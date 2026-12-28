@@ -108,7 +108,8 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
                 provider=provider,
                 registry=registry,
                 auto_approve=self._auto_approve,
-                stop=lambda: cancel_event.is_set() or not context.is_active(),
+                stop=cancel_event.is_set,
+                disconnected=lambda: not context.is_active(),
             )
             yield from events
         finally:

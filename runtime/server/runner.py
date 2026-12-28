@@ -52,20 +52,32 @@ class _StreamStopped(Exception):
 
 
 class _SinkAdapter(EventSink):
-    """One producer; reserve space for cancellation and end of stream."""
+    """One producer; reserve space for one in-flight result, terminal and EOF."""
 
-    def __init__(self, stopped: Callable[[], bool]) -> None:
+    def __init__(
+        self, stopped: Callable[[], bool], disconnected: Callable[[], bool]
+    ) -> None:
         self.events: queue.Queue[AgentEvent | None] = queue.Queue(
-            EVENT_BUFFER_SIZE + 2
+            EVENT_BUFFER_SIZE + 3
         )
         self.slots = threading.BoundedSemaphore(EVENT_BUFFER_SIZE)
         self.stopped = stopped
+        self.disconnected = disconnected
+        self.reserved_result: AgentEvent | None = None
         self.last_sequence = 0
         self.last_event: AgentEvent | None = None
 
     def emit(self, event: AgentEvent) -> None:
         while not self.slots.acquire(timeout=0.05):
+            if self.disconnected():
+                raise _StreamStopped
             if self.stopped():
+                # Tools run sequentially. Flush the current result before
+                # unwinding; no further operation can start on this path.
+                if event.event_type == EventType.TOOL_COMPLETED:
+                    self.reserved_result = event
+                    self.events.put_nowait(event)
+                    self.last_sequence = event.sequence
                 raise _StreamStopped
         self.events.put_nowait(event)
         self.last_sequence = event.sequence
@@ -108,6 +120,7 @@ def execute(
     registry: dict[str, Tool],
     auto_approve: bool = False,
     stop: Callable[[], bool] | None = None,
+    disconnected: Callable[[], bool] | None = None,
 ) -> Iterator[pb.RunEvent]:
     """Run one task and yield its events as protobuf ``RunEvent`` messages.
 
@@ -128,10 +141,13 @@ def execute(
 
     closed = threading.Event()
 
-    def stopped() -> bool:
-        return closed.is_set() or (stop is not None and stop())
+    def detached() -> bool:
+        return closed.is_set() or (disconnected is not None and disconnected())
 
-    sink = _SinkAdapter(stopped)
+    def stopped() -> bool:
+        return detached() or (stop is not None and stop())
+
+    sink = _SinkAdapter(stopped, detached)
     # A synthetic terminal event does not consume a normal queue slot.
     tail: AgentEvent | None = None
 
@@ -185,7 +201,7 @@ def execute(
             item = sink.events.get()
             if item is None:
                 return
-            if item is not tail:
+            if item is not tail and item is not sink.reserved_result:
                 sink.slots.release()
             yield _event_to_proto(item)
     finally:

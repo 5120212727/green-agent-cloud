@@ -171,3 +171,59 @@ func TestPhaseThreeBroker(t *testing.T) {
 		}
 	}
 }
+
+func TestPhaseThreeCancelDuringRecovery(t *testing.T) {
+	s, run := newJob(t)
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	_, err := s.claim(ctx, run.ID, "old")
+	check(t, err)
+	check(t, s.record(ctx, "old", interrupted(run.ID, "run.started"), false))
+	check(t, s.db.Exec(`UPDATE runs SET lease_until=now() WHERE id=?`, run.ID).Error)
+	lock := s.db.WithContext(ctx).Begin()
+	defer lock.Rollback()
+	check(t, lock.Exec(`LOCK TABLE run_events IN SHARE MODE`).Error)
+	done := make(chan error, 1)
+	go func() { done <- s.RecoverExpired(ctx) }()
+	for {
+		var blocked bool
+		check(t, s.db.WithContext(ctx).Raw(`SELECT EXISTS(SELECT FROM pg_locks WHERE relation='run_events'::regclass AND mode='RowExclusiveLock' AND NOT granted)`).Scan(&blocked).Error)
+		if blocked {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ok, err := s.cancelAttempt(ctx, run.TaskID, uuid.Nil)
+	check(t, err)
+	if !ok {
+		t.Fatal("cancel rejected")
+	}
+	check(t, lock.Commit().Error)
+	check(t, <-done)
+	assertCancelled(t, s, run, 1)
+}
+
+func assertCancelled(t *testing.T, s *Server, run model.Run, attempts int) {
+	t.Helper()
+	var history []model.Run
+	check(t, s.db.Where("task_id=?", run.TaskID).Order("attempt_count").Find(&history).Error)
+	var task model.Task
+	check(t, s.db.First(&task, "id=?", run.TaskID).Error)
+	if len(history) != attempts || history[attempts-1].Status != model.StatusCancelled || task.Status != model.StatusCancelled {
+		t.Fatal(task, history)
+	}
+}
+
+func TestPhaseThreeCancelPendingRetry(t *testing.T) {
+	s, run := newJob(t)
+	ctx := t.Context()
+	_, err := s.claim(ctx, run.ID, "old")
+	check(t, err)
+	check(t, s.record(ctx, "old", interrupted(run.ID, "control.timeout"), true))
+	ok, err := s.cancelAttempt(ctx, run.TaskID, uuid.Nil)
+	check(t, err)
+	if !ok {
+		t.Fatal("cancel rejected")
+	}
+	assertCancelled(t, s, run, 2)
+}

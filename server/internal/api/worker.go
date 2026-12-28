@@ -45,9 +45,13 @@ func finishTask(tx *gorm.DB, run model.Run, status model.RunStatus, retry bool) 
 
 func (s *Server) claim(ctx context.Context, id uuid.UUID, worker string) (model.Run, error) {
 	var run model.Run
-	result := s.db.WithContext(ctx).Raw(`UPDATE runs SET worker_id=?, lease_until=clock_timestamp()+interval '60 seconds'
- WHERE id=? AND status='pending' AND worker_id IS NULL AND NOT cancel_requested
- AND NOT EXISTS (SELECT 1 FROM run_outbox WHERE run_id=runs.id AND available_at>clock_timestamp()) RETURNING *`, worker, id).Scan(&run)
+	result := s.db.WithContext(ctx).Raw(`WITH eligible AS (
+ SELECT t.id FROM tasks t JOIN runs r ON r.task_id=t.id
+ WHERE r.id=? AND r.status='pending' AND r.worker_id IS NULL AND NOT t.cancel_requested
+ FOR UPDATE OF t
+ ) UPDATE runs SET worker_id=?, lease_until=clock_timestamp()+interval '60 seconds'
+ WHERE task_id IN (SELECT id FROM eligible) AND id=? AND status='pending' AND worker_id IS NULL AND NOT cancel_requested
+ AND NOT EXISTS (SELECT 1 FROM run_outbox WHERE run_id=runs.id AND available_at>clock_timestamp()) RETURNING *`, id, worker, id).Scan(&run)
 	return run, result.Error
 }
 

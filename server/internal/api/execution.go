@@ -55,7 +55,7 @@ func (s *Server) startRun(ctx context.Context, run model.Run) error {
 			return err
 		}
 		var requested bool
-		if err := s.db.WithContext(ctx).Raw("SELECT cancel_requested FROM runs WHERE id=?", run.ID).Scan(&requested).Error; err != nil {
+		if err := s.db.WithContext(ctx).Raw("SELECT r.cancel_requested OR t.cancel_requested FROM runs r JOIN tasks t ON t.id=r.task_id WHERE r.id=?", run.ID).Scan(&requested).Error; err != nil {
 			return err
 		}
 		if requested {
@@ -71,7 +71,7 @@ func (s *Server) startRun(ctx context.Context, run model.Run) error {
 				return err
 			}
 			if rec.EventType == "run.created" || rec.EventType == "run.started" {
-				if err := s.db.WithContext(ctx).Raw("SELECT cancel_requested FROM runs WHERE id=?", run.ID).Scan(&requested).Error; err != nil {
+				if err := s.db.WithContext(ctx).Raw("SELECT r.cancel_requested OR t.cancel_requested FROM runs r JOIN tasks t ON t.id=r.task_id WHERE r.id=?", run.ID).Scan(&requested).Error; err != nil {
 					return err
 				}
 				if requested {
@@ -224,22 +224,26 @@ func commitEvent(tx *gorm.DB, run model.Run, rec model.RunEvent, retry bool) err
 	} else if rec.Sequence != next || (rec.EventType == "run.created" && next != 1) {
 		return errors.New("unexpected event sequence")
 	}
-	if rec.EventType == "control.failed" || rec.EventType == "control.timeout" || rec.EventType == "run.failed" || rec.EventType == "run.timeout" {
-		var cancelled bool
-		if err := tx.Raw(`SELECT EXISTS(SELECT 1 FROM run_cancellations WHERE run_id=?)`, run.ID).Scan(&cancelled).Error; err != nil {
-			return err
-		}
-		if cancelled || run.CancelRequested {
-			rec = interrupted(run.ID, "control.cancelled")
-			rec.Sequence = next
-		}
-	}
 	status, err := transition(run.Status, rec.EventType)
 	if err != nil {
 		return err
 	}
 	if err := tx.Create(&rec).Error; err != nil {
 		return err
+	}
+	// Take the task lock only after the potentially slow event insert. A
+	// cancellation committed during that insert must win before any retry.
+	if terminal(status) && status != model.StatusCancelled {
+		var requested bool
+		if err := tx.Raw(`SELECT cancel_requested FROM tasks WHERE id=? FOR UPDATE`, run.TaskID).Scan(&requested).Error; err != nil {
+			return err
+		}
+		if requested || run.CancelRequested {
+			status = model.StatusCancelled
+			if err := tx.Exec(`UPDATE run_events SET event_type='control.cancelled',payload='{}',step_id=NULL WHERE id=?`, rec.ID).Error; err != nil {
+				return err
+			}
+		}
 	}
 	if rec.StepID != nil {
 		switch rec.EventType {
@@ -261,6 +265,9 @@ func commitEvent(tx *gorm.DB, run model.Run, rec model.RunEvent, retry bool) err
 		changes["started_at"] = rec.CreatedAt
 	}
 	if terminal(status) {
+		if status == model.StatusCancelled {
+			changes["cancel_requested"] = true
+		}
 		changes["finished_at"] = rec.CreatedAt
 		changes["worker_id"] = nil
 		changes["lease_until"] = nil

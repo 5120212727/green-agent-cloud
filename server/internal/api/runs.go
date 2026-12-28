@@ -4,8 +4,8 @@ import (
 	"context"
 	"github.com/5120212727/green-agent-cloud/server/internal/model"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 	"strconv"
 	"time"
 )
@@ -61,70 +61,62 @@ func (s *Server) cancelTask(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var run model.Run
-	if err := s.db.Where("task_id = ?", task.ID).Order("created_at DESC").First(&run).Error; err != nil {
-		s.failure(c, err)
-		return
-	}
-	s.requestCancel(c, run)
+	s.requestCancel(c, task.ID, uuid.Nil)
 }
 func (s *Server) cancelRun(c *gin.Context) {
 	if run, ok := s.run(c); ok {
-		s.requestCancel(c, run)
+		s.requestCancel(c, run.TaskID, run.ID)
 	}
 }
-func (s *Server) requestCancel(c *gin.Context, run model.Run) {
-	if terminal(run.Status) {
-		c.JSON(200, gin.H{"accepted": false})
-		return
-	}
+func (s *Server) requestCancel(c *gin.Context, taskID, target uuid.UUID) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
-	if run.Status == model.StatusPending {
-		accepted := false
-		err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&run, "id=?", run.ID).Error; err != nil {
-				return err
-			}
-			if run.Status != model.StatusPending {
-				return nil
-			}
-			accepted = true
-			if run.WorkerID != "" {
-				return tx.Model(&run).Update("cancel_requested", true).Error
-			}
-			if err := tx.Exec("DELETE FROM run_outbox WHERE run_id=? AND NOT dead", run.ID).Error; err != nil {
-				return err
-			}
-			return commitEvent(tx, run, interrupted(run.ID, "control.cancelled"), false)
-		})
-		if err != nil {
-			s.failure(c, err)
-			return
-		}
-		if accepted && run.WorkerID != "" {
-			_, _ = s.rt.CancelRun(ctx, run.ID.String(), "cancelled before start")
-		}
-		if accepted || terminal(run.Status) {
-			c.JSON(200, gin.H{"accepted": accepted})
-			return
-		}
-	}
-	// Keep ExecuteRun open until the runtime acknowledges with run.cancelled.
-	accepted, err := s.rt.CancelRun(ctx, run.ID.String(), "cancelled by user")
+	accepted, err := s.cancelAttempt(ctx, taskID, target)
 	if err != nil {
-		c.JSON(502, gin.H{"error": "runtime unavailable"})
+		s.failure(c, err)
 		return
 	}
-	if accepted {
-		// Do not block the control RPC behind a slow event writer.
-		result := s.db.WithContext(ctx).Exec(`INSERT INTO run_cancellations(run_id) VALUES (?) ON CONFLICT DO NOTHING`, run.ID)
-		if result.Error != nil {
-			s.failure(c, result.Error)
-			return
+	c.JSON(200, gin.H{"accepted": accepted})
+}
+
+// The task row serializes cancellation with admission and retry creation.
+// Only unclaimed runs can be locked here: active writers hold Run before Task.
+func (s *Server) cancelAttempt(ctx context.Context, taskID, target uuid.UUID) (bool, error) {
+	var run model.Run
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var state model.RunStatus
+		if err := tx.Raw(`SELECT status FROM tasks WHERE id=? FOR UPDATE`, taskID).Scan(&state).Error; err != nil || terminal(state) {
+			return err
+		}
+		if err := tx.Where("task_id=?", taskID).Order("attempt_count DESC,created_at DESC").First(&run).Error; err != nil {
+			return err
+		}
+		if terminal(run.Status) || (target != uuid.Nil && target != run.ID) {
+			run = model.Run{}
+			return nil
+		}
+		if err := tx.Exec(`UPDATE tasks SET cancel_requested=true WHERE id=?`, taskID).Error; err != nil {
+			return err
+		}
+		if run.WorkerID != "" {
+			return nil
+		}
+		if err := tx.Exec(`DELETE FROM run_outbox WHERE run_id=? AND NOT dead`, run.ID).Error; err != nil {
+			return err
+		}
+		return commitEvent(tx, run, interrupted(run.ID, "control.cancelled"), false)
+	})
+	if err != nil || run.ID == uuid.Nil {
+		return false, err
+	}
+	if run.WorkerID != "" {
+		// An unknown run is either awaiting admission or already finished.
+		// The durable intent fences admission and any subsequent retry.
+		if _, err := s.rt.CancelRun(ctx, run.ID.String(), "cancelled by user"); err != nil {
+			return false, err
 		}
 	}
-	c.JSON(200, gin.H{"accepted": accepted})
+	return true, nil
 }
 
 func (s *Server) listSteps(c *gin.Context) {

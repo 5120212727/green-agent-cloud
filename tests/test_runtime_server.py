@@ -241,6 +241,43 @@ class TestExecuteBridge:
         assert result["call_id"] == "first"
         assert result["preview"] == "saved"
 
+    def test_cancel_during_step_emit(self, monkeypatch):
+        import threading
+
+        from runtime.server import runner
+
+        entered, cancel = threading.Event(), threading.Event()
+        emit = runner._SinkAdapter.emit
+
+        def blocked(sink, event):
+            if event.event_type == EventType.STEP_STARTED:
+                entered.set()
+                assert cancel.wait(2)
+            emit(sink, event)
+
+        monkeypatch.setattr(runner._SinkAdapter, "emit", blocked)
+        provider = FakeProvider([])
+        stream = execute(
+            run_id="step",
+            task_id="",
+            workspace=".",
+            prompt="go",
+            model="fake",
+            max_steps=1,
+            stop=cancel.is_set,
+            provider=provider,
+            registry={},
+        )
+        next(stream)
+        assert entered.wait(2)
+        cancel.set()
+        assert [e.event_type for e in stream] == [
+            "run.started",
+            "step.started",
+            "run.cancelled",
+        ]
+        assert not provider.calls
+
     def test_crash_synthesizes_run_failed(self) -> None:
         class Boom:
             model = "boom"
@@ -354,6 +391,58 @@ class TestAgentRuntimeService:
             assert json.loads(step.payload)["model"] == model
         assert sorted(seen) == ["backup", "one", "two"]
         assert template.model == "default"
+
+    @pytest.mark.parametrize("status", [503, 429])
+    def test_cancel_prevents_fallback_and_retry(
+        self, channel, monkeypatch, status
+    ):
+        import threading
+        import time
+        from types import SimpleNamespace
+
+        from agent.llm import Provider, ProviderError
+
+        entered, release = threading.Event(), threading.Event()
+        seen = []
+
+        def create(*, model, **kwargs):
+            seen.append(model)
+            if status == 503:
+                entered.set()
+                assert release.wait(5)
+            raise ProviderError("busy", status_code=status)
+
+        def backoff(delay):
+            entered.set()
+            time.sleep(delay)
+
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        template = Provider(
+            model="main", fallbacks=["backup"], client=client, sleep=backoff
+        )
+        monkeypatch.setattr(
+            "runtime.server.runner.build_provider", lambda: template
+        )
+        stub = pbgrpc.AgentRuntimeStub(channel)
+        stream = stub.ExecuteRun(pb.RunRequest(run_id="retry"), timeout=5)
+        try:
+            assert entered.wait(2)
+            assert stub.CancelRun(
+                pb.CancelRunRequest(run_id="retry"), timeout=1
+            ).accepted
+        finally:
+            release.set()
+        started = time.monotonic()
+        assert [e.event_type for e in stream] == [
+            "run.created",
+            "run.started",
+            "step.started",
+            "run.cancelled",
+        ]
+        assert time.monotonic() - started < 1.5
+        assert seen == ["main"]
 
     def test_cancel_under_load(self, channel, monkeypatch):
         import threading

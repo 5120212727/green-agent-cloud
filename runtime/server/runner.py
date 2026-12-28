@@ -52,7 +52,7 @@ class _StreamStopped(Exception):
 
 
 class _SinkAdapter(EventSink):
-    """One producer; reserve space for one in-flight result, terminal and EOF."""
+    """Reserve space for one in-flight result, terminal and EOF."""
 
     def __init__(
         self, stopped: Callable[[], bool], disconnected: Callable[[], bool]

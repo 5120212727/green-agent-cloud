@@ -24,8 +24,9 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 
+from agent.llm import ModelCancelled, Provider
 from agent.tools import Args, Tool, definitions
 
 if TYPE_CHECKING:
@@ -272,8 +273,10 @@ def run_agent(
     messages = initial_messages(task, instructions, prior_messages)
 
     def check_stop(pending: Sequence[object] = ()) -> None:
-        if stop is None or not stop():
-            return
+        if stop is not None and stop():
+            cancel(pending)
+
+    def cancel(pending: Sequence[object] = ()) -> NoReturn:
         # An assistant tool batch needs a matching reply for every call.
         for call in pending:
             messages.append(
@@ -307,9 +310,16 @@ def run_agent(
             },
         )
 
+        check_stop()  # Sending step.started may have blocked.
         try:
-            response = provider.respond(messages, tools)
+            if isinstance(provider, Provider) and stop is not None:
+                response = provider.respond(messages, tools, stop=stop)
+            else:
+                response = provider.respond(messages, tools)
+        except ModelCancelled:
+            cancel()
         except Exception as error:  # model/network failure surfaces as an event
+            check_stop()
             if ledger is not None:
                 ledger.emit(
                     EventType.RUN_FAILED,

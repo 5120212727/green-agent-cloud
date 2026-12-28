@@ -30,6 +30,10 @@ Log = Callable[[str], None]
 Sleep = Callable[[float], None]
 
 
+class ModelCancelled(Exception):
+    """The run stopped before another model request could start."""
+
+
 class ConfigError(Exception):
     """A required setting is missing."""
 
@@ -137,8 +141,15 @@ def create_with_retry(
     models: Sequence[str],
     log: Log,
     sleep: Sleep = time.sleep,
+    *,
+    stop: Callable[[], bool] | None = None,
 ) -> tuple[Any, str]:
     """Call chat.completions.create; return (response, model that answered)."""
+
+    def check_stop() -> None:
+        if stop is not None and stop():
+            raise ModelCancelled
+
     last_error: BaseException | None = None
 
     for index, model in enumerate(models):
@@ -146,10 +157,12 @@ def create_with_retry(
         request = {**body, "model": model}
 
         for attempt in range(1, RETRY_ATTEMPTS + 1):
+            check_stop()
             try:
                 response = client.chat.completions.create(**request)
                 return response, model
             except Exception as error:
+                check_stop()
                 last_error = error
                 if not is_retryable(error):
                     raise
@@ -164,7 +177,15 @@ def create_with_retry(
                 wait = RETRY_DELAY_SECONDS * attempt
                 retry = f"{attempt}/{RETRY_ATTEMPTS - 1}"
                 log(f"model busy ({status}); retry {retry} in {wait:g}s")
-                sleep(wait)
+                if stop is None:
+                    sleep(wait)
+                else:
+                    # The stop predicate also covers transport disconnects.
+                    while wait > 0:
+                        check_stop()
+                        delay = min(wait, 0.05)
+                        sleep(delay)
+                        wait -= delay
 
     if last_error is not None:
         raise last_error
@@ -203,6 +224,8 @@ class Provider:
         self,
         messages: Sequence[dict[str, Any]],
         tools: Sequence[dict[str, Any]] | None = None,
+        *,
+        stop: Callable[[], bool] | None = None,
     ) -> Any:
         body: dict[str, Any] = {"messages": list(messages)}
         if tools:
@@ -210,7 +233,7 @@ class Provider:
             body["tool_choice"] = "auto"
         models = unique([self.model, *self.fallbacks])
         response, model = create_with_retry(
-            self._client, body, models, self._log, self._sleep
+            self._client, body, models, self._log, self._sleep, stop=stop
         )
         self.model = model
         return response

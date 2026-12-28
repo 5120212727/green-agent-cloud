@@ -117,9 +117,9 @@ def _run(
     shell: bool,
 ) -> str:
     env = {**os.environ, **QUIET_ENV}
-    flags = (
-        subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
-    )
+    flags = 0
+    if sys.platform == "win32":
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP
     try:
         process = subprocess.Popen(
             argv,

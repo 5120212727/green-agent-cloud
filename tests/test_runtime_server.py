@@ -159,6 +159,39 @@ class TestExecuteBridge:
         )
         assert events[-1].event_type == "run.cancelled"
 
+    def test_cancel_unblocks_full_queue(self, monkeypatch):
+        import threading
+
+        from runtime.server import runner
+
+        monkeypatch.setattr(runner, "EVENT_BUFFER_SIZE", 1)
+        cancel = threading.Event()
+        provider = FakeProvider([])
+        stream = execute(
+            run_id="backpressure",
+            task_id="t",
+            workspace=".",
+            prompt="go",
+            model="test",
+            max_steps=1,
+            provider=provider,
+            registry={},
+            stop=cancel.is_set,
+        )
+        assert next(stream).event_type == "run.created"
+        worker = next(
+            t
+            for t in threading.enumerate()
+            if t.name == "agent-run-backpressure"
+        )
+        cancel.set()
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        events = list(stream)
+        assert events[-1].event_type == "run.cancelled"
+        assert [e.sequence for e in events] == list(range(2, len(events) + 2))
+        assert not provider.calls
+
     def test_crash_synthesizes_run_failed(self) -> None:
         class Boom:
             model = "boom"

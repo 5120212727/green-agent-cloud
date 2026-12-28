@@ -81,7 +81,7 @@ func (s *Server) startRun(run model.Run) {
 
 func decodeEvent(id uuid.UUID, ev *pb.RunEvent) (model.RunEvent, error) {
 	eventID, err := uuid.Parse(ev.EventId)
-	if err != nil || eventID == uuid.Nil || ev.RunId != id.String() || ev.Sequence < 1 || ev.EventType == "" || ev.EventType == "control.failed" || ev.EventType == "control.timeout" || !json.Valid(ev.Payload) {
+	if err != nil || eventID == uuid.Nil || ev.RunId != id.String() || ev.Sequence < 1 || ev.EventType == "" || ev.EventType == "control.failed" || ev.EventType == "control.timeout" || ev.EventType == "control.cancelled" || !json.Valid(ev.Payload) {
 		return model.RunEvent{}, errors.New("invalid runtime event")
 	}
 	created, err := time.Parse(time.RFC3339Nano, ev.CreatedAt)
@@ -141,6 +141,20 @@ func (s *Server) appendEvent(rec model.RunEvent) error {
 		}
 		if rec.Sequence == 0 {
 			rec.Sequence = next
+		} else if rec.Sequence < next {
+			// Compare JSONB semantically and timestamps at PostgreSQL precision.
+			var identical bool
+			err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM run_events
+                WHERE run_id=? AND sequence=? AND id=? AND event_type=?
+                  AND step_id IS NOT DISTINCT FROM ? AND payload=CAST(? AS jsonb)
+                  AND created_at=?)`, run.ID, rec.Sequence, rec.ID, rec.EventType, rec.StepID, string(rec.Payload), rec.CreatedAt.Truncate(time.Microsecond)).Scan(&identical).Error
+			if err != nil {
+				return err
+			}
+			if identical {
+				return nil
+			}
+			return errors.New("conflicting event at existing sequence")
 		} else if rec.Sequence != next || (rec.EventType == "run.created" && next != 1) {
 			return errors.New("unexpected event sequence")
 		}

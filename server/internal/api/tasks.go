@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"github.com/5120212727/green-agent-cloud/server/internal/model"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -15,6 +16,8 @@ func lockProject(tx *gorm.DB, owner, id uuid.UUID) (model.Project, error) {
 	err := ownedProjects(tx, owner).Clauses(clause.Locking{Strength: "UPDATE"}).First(&project, "id = ?", id).Error
 	return project, err
 }
+
+var errKeyConflict = errors.New("idempotency key already used for a different task")
 
 type taskInput struct {
 	Title    string  `json:"title" binding:"max=255"`
@@ -71,12 +74,19 @@ func (s *Server) createTask(c *gin.Context) {
 			if err := tx.Where("project_id = ? AND idempotency_key = ?", id, *req.Key).First(&task).Error; err != nil {
 				return err
 			}
+			if task.Prompt != req.Prompt || task.Title != req.Title || task.Model != req.Model || task.MaxSteps != req.MaxSteps || task.Branch != req.Branch {
+				return errKeyConflict
+			}
 			return tx.Where("task_id = ?", task.ID).Order("created_at ASC").First(&run).Error
 		}
 		created = true
 		run = model.Run{ID: runID, TaskID: task.ID, Status: model.StatusPending, Workspace: workspace, Prompt: req.Prompt, Model: req.Model, MaxSteps: req.MaxSteps}
 		return tx.Create(&run).Error
 	})
+	if errors.Is(err, errKeyConflict) {
+		c.JSON(409, gin.H{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		s.failure(c, err)
 		return

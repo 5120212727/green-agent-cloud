@@ -44,20 +44,32 @@ log = logging.getLogger("runtime.server.runner")
 # letting the model use the safe, recoverable tools inside a git workspace.
 
 
-class _SinkAdapter(EventSink):
-    """Pushes each domain event across the live gRPC event queue."""
+EVENT_BUFFER_SIZE = 64
 
-    def __init__(
-        self, events: queue.Queue[AgentEvent | BaseException | None]
-    ) -> None:
-        self.events = events
+
+class _StreamStopped(Exception):
+    pass
+
+
+class _SinkAdapter(EventSink):
+    """One producer; reserve space for cancellation and end of stream."""
+
+    def __init__(self, stopped: Callable[[], bool]) -> None:
+        self.events: queue.Queue[AgentEvent | None] = queue.Queue(
+            EVENT_BUFFER_SIZE + 2
+        )
+        self.slots = threading.BoundedSemaphore(EVENT_BUFFER_SIZE)
+        self.stopped = stopped
         self.last_sequence = 0
         self.last_event: AgentEvent | None = None
 
     def emit(self, event: AgentEvent) -> None:
+        while not self.slots.acquire(timeout=0.05):
+            if self.stopped():
+                raise _StreamStopped
+        self.events.put_nowait(event)
         self.last_sequence = event.sequence
         self.last_event = event
-        self.events.put(event)
 
 
 def _event_to_proto(event: AgentEvent) -> pb.RunEvent:
@@ -114,10 +126,17 @@ def execute(
         auto_approve=auto_approve,
     )
 
-    events: queue.Queue[AgentEvent | BaseException | None] = queue.Queue()
-    sink = _SinkAdapter(events)
+    closed = threading.Event()
+
+    def stopped() -> bool:
+        return closed.is_set() or (stop is not None and stop())
+
+    sink = _SinkAdapter(stopped)
+    # A synthetic terminal event does not consume a normal queue slot.
+    tail: AgentEvent | None = None
 
     def run() -> None:
+        nonlocal tail
         try:
             run_agent(
                 prompt,
@@ -127,49 +146,50 @@ def execute(
                 max_steps=max_steps or 30,
                 run_id=run_id,
                 sink=sink,
-                stop=stop,
+                stop=stopped,
             )
-        except AgentError as error:
-            # Expected run failures already have a structured terminal event.
-            # Report a bare AgentError to the gRPC transport as a failure.
-            # Expected failures already emitted a structured terminal event.
-            log.info("run %s ended: %s", run_id, error)
-        except BaseException as error:  # noqa: BLE001 - worker boundary
-            log.exception("run %s crashed", run_id)
-            terminal = {
+        except _StreamStopped:
+            tail = AgentEvent(
+                run_id=run_id,
+                sequence=sink.last_sequence + 1,
+                event_type=EventType.RUN_CANCELLED,
+            )
+        except BaseException as error:
+            if not isinstance(error, AgentError):
+                log.exception("run %s crashed", run_id)
+            if sink.last_event is None or sink.last_event.event_type not in {
                 EventType.RUN_COMPLETED,
                 EventType.RUN_FAILED,
                 EventType.RUN_CANCELLED,
-            }
-            if (
-                sink.last_event is None
-                or sink.last_event.event_type not in terminal
-            ):
-                events.put(
-                    AgentEvent(
-                        run_id=run_id,
-                        sequence=sink.last_sequence + 1,
-                        event_type=EventType.RUN_FAILED,
-                        payload={
-                            "error": str(error),
-                            "error_type": type(error).__name__,
-                        },
-                    )
+            }:
+                tail = AgentEvent(
+                    run_id=run_id,
+                    sequence=sink.last_sequence + 1,
+                    event_type=EventType.RUN_FAILED,
+                    payload={
+                        "error": str(error),
+                        "error_type": type(error).__name__,
+                    },
                 )
         finally:
-            events.put(None)
+            if tail is not None:
+                sink.events.put_nowait(tail)
+            sink.events.put_nowait(None)
 
     worker = threading.Thread(
         target=run, name=f"agent-run-{run_id}", daemon=True
     )
     worker.start()
-    while True:
-        item = events.get()
-        if item is None:
-            return
-        if isinstance(item, BaseException):
-            raise item
-        yield _event_to_proto(item)
+    try:
+        while True:
+            item = sink.events.get()
+            if item is None:
+                return
+            if item is not tail:
+                sink.slots.release()
+            yield _event_to_proto(item)
+    finally:
+        closed.set()
 
 
 def build_provider(model: str | None = None) -> Provider:

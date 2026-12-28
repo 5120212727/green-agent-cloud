@@ -12,9 +12,9 @@ Go Gin API 负责用户、项目、任务、运行记录和事件账本，并通
 - `GET /api/v1/projects/{project_id}/tasks`、`GET /api/v1/tasks/{task_id}` 查询任务
 - `GET /api/v1/tasks/{task_id}/runs` 查询运行记录
 - `GET /api/v1/runs/{run_id}` 查询状态
-- `GET /api/v1/runs/{run_id}/events?after=N` 查询并重放事件
+- `GET /api/v1/runs/{run_id}/events?after=N&limit=100` 按序号重放事件。`limit` 范围 1–500，默认 100；`has_more` 为真时将 `next_after` 作为下一页的 `after`。
 - `POST /api/v1/runs/{run_id}/cancel` 取消运行
-- 相同项目中的 `idempotency_key` 重复提交会返回原 Task 和 Run
+- 相同项目中的 `idempotency_key` 重复提交时，若提示词、标题、模型、最大步数和分支（应用默认值后）一致，返回原 Task 和 Run；否则返回 HTTP 409。
 - Runtime 事件逐条到达后，和 Run 状态在同一个数据库事务中写入
 
 ## 启动

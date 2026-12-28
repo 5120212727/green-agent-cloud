@@ -35,12 +35,24 @@ func (s *Server) listEvents(c *gin.Context) {
 		invalid(c)
 		return
 	}
+	limit, err := strconv.Atoi(c.DefaultQuery("limit", "100"))
+	if err != nil || limit < 1 || limit > 500 {
+		invalid(c)
+		return
+	}
 	var events []model.RunEvent
-	if err := s.db.Where("run_id = ? AND sequence > ?", run.ID, after).Order("sequence ASC").Find(&events).Error; err != nil {
+	if err := s.db.Where("run_id = ? AND sequence > ?", run.ID, after).Order("sequence ASC").Limit(limit + 1).Find(&events).Error; err != nil {
 		s.failure(c, err)
 		return
 	}
-	c.JSON(200, gin.H{"events": events})
+	more := len(events) > limit
+	if more {
+		events = events[:limit]
+	}
+	if len(events) > 0 {
+		after = events[len(events)-1].Sequence
+	}
+	c.JSON(200, gin.H{"events": events, "next_after": after, "has_more": more})
 }
 func (s *Server) cancelTask(c *gin.Context) {
 	task, ok := s.task(c)

@@ -67,7 +67,8 @@ func TestPhaseTwoFlow(t *testing.T) {
 	defer pool.Close()
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	New(gdb, fakeRuntime{}, slog.New(slog.NewTextHandler(os.Stderr, nil)), t.TempDir()).Register(router)
+	srv := New(gdb, fakeRuntime{}, slog.New(slog.NewTextHandler(os.Stderr, nil)), t.TempDir())
+	srv.Register(router)
 	suffix := uuid.NewString()
 	email := "phase2-" + suffix + "@example.com"
 	registered := request(router, http.MethodPost, "/api/v1/auth/register", "", `{"username":"Alice","email":"`+email+`","password":"correct horse battery"}`)
@@ -100,7 +101,11 @@ func TestPhaseTwoFlow(t *testing.T) {
 	}
 	title := "A" + strings.Repeat("中", 118) + "🌱"
 	first := request(router, http.MethodPost, "/api/v1/projects/"+project+"/tasks", token, `{"prompt":"`+title+`末尾","idempotency_key":"`+suffix+`"}`)
-	second := request(router, http.MethodPost, "/api/v1/projects/"+project+"/tasks", token, `{"prompt":"Changed request","idempotency_key":"`+suffix+`"}`)
+	second := request(router, http.MethodPost, "/api/v1/projects/"+project+"/tasks", token, `{"prompt":"`+title+`末尾","idempotency_key":"`+suffix+`"}`)
+	conflict := request(router, http.MethodPost, "/api/v1/projects/"+project+"/tasks", token, `{"prompt":"Changed request","idempotency_key":"`+suffix+`"}`)
+	if conflict.code != 409 {
+		t.Fatalf("changed task: %d", conflict.code)
+	}
 	if first.code != 201 || second.code != 200 {
 		t.Fatalf("task idempotency: %d %d %v", first.code, second.code, second.body)
 	}
@@ -128,6 +133,34 @@ func TestPhaseTwoFlow(t *testing.T) {
 	events := request(router, http.MethodGet, "/api/v1/runs/"+runID+"/events?after=2", token, "")
 	if events.code != 200 || len(events.body["events"].([]any)) != 2 {
 		t.Fatalf("event replay: %d %v", events.code, events.body)
+	}
+	var last model.RunEvent
+	if err := gdb.Where("run_id=?", runID).Order("sequence DESC").First(&last).Error; err != nil {
+		t.Fatal(err)
+	}
+	last.Payload = json.RawMessage(`{ }`)
+	if err := srv.appendEvent(last); err != nil {
+		t.Fatal(err)
+	}
+	last.Payload = json.RawMessage(`{"different":true}`)
+	if srv.appendEvent(last) == nil {
+		t.Fatal("accepted conflicting event")
+	}
+	path := "/api/v1/runs/" + runID + "/events?limit="
+	if request(router, http.MethodGet, path+"501", token, "").code != 400 {
+		t.Fatal("accepted invalid limit")
+	}
+	for i, cursor := range []string{"0", "2", "4"} {
+		page := request(router, http.MethodGet, path+"2&after="+cursor, token, "")
+		rows := page.body["events"].([]any)
+		if len(rows) != min(2, 4-i*2) || page.body["next_after"] != float64(min(4, 2*i+2)) || page.body["has_more"] != (i == 0) {
+			t.Fatalf("page %d: %v", i, page.body)
+		}
+		for j, row := range rows {
+			if row.(map[string]any)["sequence"] != float64(i*2+j+1) {
+				t.Fatal("unexpected sequence")
+			}
+		}
 	}
 	other := request(router, http.MethodPost, "/api/v1/auth/register", "", `{"username":"Bob","email":"other-`+suffix+`@example.com","password":"correct horse battery"}`)
 	if other.code != 201 {

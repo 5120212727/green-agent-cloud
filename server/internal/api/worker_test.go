@@ -227,3 +227,79 @@ func TestPhaseThreeCancelPendingRetry(t *testing.T) {
 	}
 	assertCancelled(t, s, run, 2)
 }
+
+func TestPhaseThreePublisherIsolation(t *testing.T) {
+	url := os.Getenv("TEST_RABBITMQ_URL")
+	if url == "" {
+		t.Skip("requires disposable RabbitMQ")
+	}
+	s, run := newJob(t)
+	ctx, stop := context.WithTimeout(t.Context(), 22*time.Second)
+	entered, release := make(chan struct{}), make(chan struct{})
+	finished := make(chan error, 1)
+	exit := make(chan struct{})
+	go func() {
+		defer close(exit)
+		_ = queue.Serve(ctx, url, s.db, func(worker context.Context, id uuid.UUID) error {
+			if id != run.ID {
+				return nil
+			}
+			claimed, err := s.claim(worker, id, "isolation")
+			if err != nil || claimed.ID == uuid.Nil {
+				return err
+			}
+			if err := s.record(worker, "isolation", interrupted(id, "run.started"), false); err != nil {
+				return err
+			}
+			close(entered)
+			select {
+			case <-worker.Done():
+				finished <- worker.Err()
+				return worker.Err()
+			case <-release:
+			}
+			err = s.record(worker, "isolation", interrupted(id, "run.completed"), false)
+			finished <- err
+			return err
+		})
+	}()
+	defer func() { stop(); <-exit }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	lock := s.db.WithContext(ctx).Begin()
+	defer lock.Rollback()
+	check(t, lock.Exec(`LOCK TABLE run_outbox IN ACCESS EXCLUSIVE MODE`).Error)
+	// Hold until the publisher's first query has timed out and released its lock request.
+	wait := func(query string, want bool) {
+		t.Helper()
+		for {
+			var value bool
+			check(t, s.db.WithContext(ctx).Raw(query).Scan(&value).Error)
+			if value == want {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	const waiting = `SELECT EXISTS(SELECT FROM pg_locks WHERE relation='run_outbox'::regclass AND NOT granted)`
+	wait(waiting, true)
+	wait(waiting, false)
+	check(t, lock.Exec(`INSERT INTO run_outbox(run_id) VALUES (?)`, run.ID).Error)
+	check(t, lock.Commit().Error)
+	wait(`SELECT EXISTS(SELECT FROM run_outbox WHERE run_id='`+run.ID.String()+`')`, false)
+	close(release)
+	select {
+	case err := <-finished:
+		check(t, err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	var task model.Task
+	check(t, s.db.First(&task, "id=?", run.TaskID).Error)
+	if task.Status != model.StatusCompleted || task.AttemptCount != 1 {
+		t.Fatal(task)
+	}
+}

@@ -48,16 +48,5 @@ func main() {
 			}
 		}
 	}()
-	for ctx.Err() == nil {
-		err := queue.Serve(ctx, cfg.RabbitURL, store, func(ctx context.Context, id uuid.UUID) error { return svc.ProcessRun(ctx, id, worker) })
-		if ctx.Err() != nil {
-			return
-		}
-		slog.Error("queue disconnected; reconnecting", "error", err)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(2 * time.Second):
-		}
-	}
+	_ = queue.Serve(ctx, cfg.RabbitURL, store, func(ctx context.Context, id uuid.UUID) error { return svc.ProcessRun(ctx, id, worker) })
 }

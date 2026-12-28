@@ -5,6 +5,7 @@ package queue
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,49 +19,73 @@ const Dead = "green.runs.dead"
 type Handler func(context.Context, uuid.UUID) error
 
 func Serve(ctx context.Context, url string, db *gorm.DB, handle Handler) error {
+	// A publisher timeout must never cancel an in-flight delivery or its lease.
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		reconnect(ctx, url, "publisher", func(ch *amqp.Channel) error { return publishLoop(ctx, db, ch) })
+	}()
+	reconnect(ctx, url, "consumer", func(ch *amqp.Channel) error {
+		if err := ch.Qos(1, 0, false); err != nil {
+			return err
+		}
+		messages, err := ch.ConsumeWithContext(ctx, Runs, "", false, false, false, false, nil)
+		if err != nil {
+			return err
+		}
+		return consume(ctx, messages, handle)
+	})
+	<-stopped
+	return ctx.Err()
+}
+
+func reconnect(ctx context.Context, url, role string, serve func(*amqp.Channel) error) {
+	for ctx.Err() == nil {
+		err := session(url, serve)
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Error("queue reconnecting", "role", role, "error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func session(url string, serve func(*amqp.Channel) error) error {
 	conn, err := amqp.Dial(url)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	pub, err := conn.Channel()
+	ch, err := conn.Channel()
 	if err != nil {
 		return err
 	}
 	for _, name := range []string{Dead, Runs} {
-		if _, err = pub.QueueDeclare(name, true, false, false, false, nil); err != nil {
+		if _, err = ch.QueueDeclare(name, true, false, false, false, nil); err != nil {
 			return err
 		}
 	}
-	if err = pub.Confirm(false); err != nil {
+	return serve(ch)
+}
+
+func publishLoop(ctx context.Context, db *gorm.DB, pub *amqp.Channel) error {
+	if err := pub.Confirm(false); err != nil {
 		return err
 	}
 	returned := pub.NotifyReturn(make(chan amqp.Return, 1))
-	sub, err := conn.Channel()
-	if err != nil {
-		return err
-	}
-	if err = sub.Qos(1, 0, false); err != nil {
-		return err
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	messages, err := sub.ConsumeWithContext(ctx, Runs, "", false, false, false, false, nil)
-	if err != nil {
-		return err
-	}
-	stopped := make(chan struct{})
-	var consumeErr error
-	go func() { defer close(stopped); consumeErr = consume(ctx, messages, handle) }()
-	defer func() { cancel(); <-stopped }()
+	closed := pub.NotifyClose(make(chan *amqp.Error, 1))
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-stopped:
-			return consumeErr
+		case <-closed:
+			return errors.New("publisher closed")
 		case <-ticker.C:
 			for i := 0; i < 32; i++ {
 				sent, err := publish(ctx, db, pub, returned)

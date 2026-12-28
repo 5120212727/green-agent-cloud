@@ -112,8 +112,10 @@ func (s *Server) cancelAttempt(ctx context.Context, taskID, target uuid.UUID) (b
 	if run.WorkerID != "" {
 		// An unknown run is either awaiting admission or already finished.
 		// The durable intent fences admission and any subsequent retry.
-		if _, err := s.rt.CancelRun(ctx, run.ID.String(), "cancelled by user"); err != nil {
-			return false, err
+		notify, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		if _, err := s.rt.CancelRun(notify, run.ID.String(), "cancelled by user"); err != nil {
+			s.log.Warn("cancel persisted; worker will retry delivery", "run_id", run.ID, "error", err)
 		}
 	}
 	return true, nil

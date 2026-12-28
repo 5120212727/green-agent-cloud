@@ -75,14 +75,37 @@ func (s *Server) ProcessRun(ctx context.Context, id uuid.UUID, worker string) er
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-	defer cancel()
+	stopped := make(chan struct{})
+	defer func() { cancel(); <-stopped }()
 	go func() {
+		defer close(stopped)
+		poll := time.NewTicker(time.Second)
+		defer poll.Stop()
+		cancellations := poll.C
 		ticker := time.NewTicker(20 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-cancellations:
+				// API delivery is best effort. Keep the event stream open for any
+				// already-running tool result and for the actual terminal event.
+				probe, stop := context.WithTimeout(ctx, 2*time.Second)
+				var requested bool
+				err := s.db.WithContext(probe).Raw(`SELECT cancel_requested FROM tasks WHERE id=?`, run.TaskID).Scan(&requested).Error
+				if err == nil && requested {
+					var accepted bool
+					accepted, err = s.rt.CancelRun(probe, run.ID.String(), "persistent task cancellation")
+					if accepted && err == nil {
+						cancellations = nil
+						poll.Stop()
+					}
+				}
+				stop()
+				if err != nil && ctx.Err() == nil {
+					s.log.Warn("cancel reconciliation", "run_id", run.ID, "error", err)
+				}
 			case <-ticker.C:
 				beat, stop := context.WithTimeout(ctx, 10*time.Second)
 				err := s.renew(beat, run)

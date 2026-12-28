@@ -299,7 +299,9 @@ func commitEvent(tx *gorm.DB, run model.Run, rec model.RunEvent, retry bool) err
 	}
 	// Take the task lock only after the potentially slow event insert. A
 	// cancellation committed during that insert must win before any retry.
-	if terminal(status) && status != model.StatusCancelled {
+	// A late request cannot undo a completed execution. Preserve its
+	// original event and result; cancellation fences failures and retries.
+	if status == model.StatusFailed || status == model.StatusTimeout {
 		var requested bool
 		if err := tx.Raw(`SELECT cancel_requested FROM tasks WHERE id=? FOR UPDATE`, run.TaskID).Scan(&requested).Error; err != nil {
 			return err

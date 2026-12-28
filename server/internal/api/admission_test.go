@@ -3,11 +3,15 @@ package api
 import (
 	"context"
 	pb "github.com/5120212727/green-agent-cloud/server/gen/agentruntime/v1"
+	"github.com/5120212727/green-agent-cloud/server/internal/model"
 	rt "github.com/5120212727/green-agent-cloud/server/internal/runtime"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -77,4 +81,82 @@ func TestPhaseThreeCancelBeforeRegistration(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	assertCancelled(t, s, run, 1)
+}
+
+type unavailableCancel struct {
+	fakeRuntime
+	attempts           atomic.Int32
+	entered, cancelled chan struct{}
+}
+
+func (r *unavailableCancel) CancelRun(ctx context.Context, id, reason string) (bool, error) {
+	if r.attempts.Add(1) <= 2 {
+		return false, status.Error(codes.Unavailable, "temporary outage")
+	}
+	close(r.cancelled)
+	return true, nil
+}
+func (r *unavailableCancel) ExecuteRun(ctx context.Context, req *pb.RunRequest, admit func() error, emit func(*pb.RunEvent) error) error {
+	if err := admit(); err != nil {
+		return err
+	}
+	for i, kind := range []string{"run.started", "tool.called", "tool.completed", "run.cancelled"} {
+		if kind == "tool.completed" {
+			close(r.entered)
+			select {
+			case <-r.cancelled:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if err := emit(&pb.RunEvent{RunId: req.RunId, EventId: uuid.NewString(), EventType: kind, Sequence: int64(i + 1), Payload: []byte(`{}`), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func TestPhaseThreeRetryCancellation(t *testing.T) {
+	s, run := newJob(t)
+	rt := &unavailableCancel{entered: make(chan struct{}), cancelled: make(chan struct{})}
+	s.rt = rt
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.ProcessRun(ctx, run.ID, "worker") }()
+	select {
+	case <-rt.entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	ok, err := s.cancelAttempt(ctx, run.TaskID, uuid.Nil)
+	check(t, err)
+	if !ok {
+		t.Fatal("not accepted")
+	}
+	check(t, <-done)
+	assertCancelled(t, s, run, 1)
+	var count int64
+	check(t, s.db.Model(&model.RunEvent{}).Where("run_id=? AND event_type='tool.completed'", run.ID).Count(&count).Error)
+	if count != 1 || rt.attempts.Load() != 3 {
+		t.Fatal(count, rt.attempts.Load())
+	}
+}
+func TestPhaseThreeLateCancelPreservesCompletion(t *testing.T) {
+	s, run := newJob(t)
+	ctx := t.Context()
+	_, err := s.claim(ctx, run.ID, "worker")
+	check(t, err)
+	check(t, s.record(ctx, "worker", interrupted(run.ID, "run.started"), false))
+	result := interrupted(run.ID, "run.completed")
+	result.Payload = []byte(`{"text":"done"}`)
+	_, err = s.cancelAttempt(ctx, run.TaskID, uuid.Nil)
+	check(t, err)
+	check(t, s.record(ctx, "worker", result, false))
+	var task model.Task
+	check(t, s.db.First(&task, "id=?", run.TaskID).Error)
+	var text string
+	check(t, s.db.Raw(`SELECT payload->>'text' FROM run_events WHERE id=? AND event_type='run.completed'`, result.ID).Scan(&text).Error)
+	if task.Status != model.StatusCompleted || text != "done" {
+		t.Fatal(task, text)
+	}
 }

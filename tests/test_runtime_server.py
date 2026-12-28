@@ -348,9 +348,32 @@ class TestAgentRuntimeService:
         finally:
             server.stop(grace=0.1)
 
-    @pytest.mark.parametrize("valid", [True, False])
+    def test_tool_ack_cannot_start_run(self, channel, service, monkeypatch):
+        providers = []
+
+        def provider(model):
+            providers.append(model)
+            return FakeProvider([reply(FakeMessage("done"))])
+
+        monkeypatch.setattr(service, "_get_provider", provider)
+        stub = pbgrpc.AgentRuntimeStub(channel)
+        request = pb.RunRequest(run_id="startup", prompt="hello")
+        invalid = pb.RunRequest(run_id="startup", tool_event_id="unrelated")
+        for _ in range(4):  # More than the fixture's stream and run limits.
+            stream = stub.ExecuteGuarded(iter([request, invalid]), timeout=3)
+            with pytest.raises(grpc.RpcError) as error:
+                list(stream)
+            assert error.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert not service._cancels
+            assert not providers
+        confirm = pb.RunRequest(run_id="startup")
+        events = list(stub.ExecuteGuarded(iter([request, confirm]), timeout=3))
+        assert events[-1].event_type == "run.completed"
+        assert len(providers) == 1
+
+    @pytest.mark.parametrize("mode", ["valid", "wrong", "replay"])
     def test_tool_requires_durable_ack(
-        self, channel, service, monkeypatch, valid
+        self, channel, service, monkeypatch, mode
     ):
         import queue
 
@@ -360,8 +383,11 @@ class TestAgentRuntimeService:
         tool = make_tool("echo", lambda args: calls.append(args) or "ok")
         monkeypatch.setattr(runner, "build_registry", lambda _: {"echo": tool})
         call = tool_call("c1", "echo", {"text": "hi"})
+        tools = [call]
+        if mode == "replay":
+            tools.append(tool_call("c2", "echo", {"text": "second"}))
         provider = FakeProvider(
-            [reply(FakeMessage(None, [call])), reply(FakeMessage("done"))]
+            [reply(FakeMessage(None, tools)), reply(FakeMessage("done"))]
         )
         monkeypatch.setattr(service, "_get_provider", lambda _: provider)
         ack = queue.Queue()
@@ -369,15 +395,24 @@ class TestAgentRuntimeService:
         def requests():
             yield pb.RunRequest(run_id="tool", prompt="hi")
             yield pb.RunRequest(run_id="tool")
-            yield pb.RunRequest(run_id="tool", tool_event_id=ack.get(timeout=3))
+            for _ in tools:
+                yield pb.RunRequest(
+                    run_id="tool", tool_event_id=ack.get(timeout=3)
+                )
 
         stream = pbgrpc.AgentRuntimeStub(channel).ExecuteGuarded(
             requests(), timeout=5
         )
         event = next(e for e in stream if e.event_type == "tool.called")
         assert not calls
-        ack.put(event.event_id if valid else "wrong")
-        if valid:
+        ack.put("wrong" if mode == "wrong" else event.event_id)
+        if mode == "replay":
+            second = next(e for e in stream if e.event_type == "tool.called")
+            assert second.event_id != event.event_id
+            ack.put(event.event_id)
+            assert stream.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert calls == [{"text": "hi"}]
+        elif mode == "valid":
             assert list(stream)[-1].event_type == "run.completed"
             assert len(calls) == 1
         else:

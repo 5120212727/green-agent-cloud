@@ -175,6 +175,12 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
                     (("registered", run_id), ("tool-ack", "v1"))
                 )
                 confirmation = _receive(confirmations, context, cancel_event)
+                if confirmation.tool_event_id:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "unexpected tool confirmation during startup",
+                    )
+                    return
                 if (
                     confirmation.run_id != run_id
                     or cancel_event.is_set()

@@ -1,0 +1,147 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	pb "github.com/5120212727/green-agent-cloud/server/gen/agentruntime/v1"
+	"github.com/5120212727/green-agent-cloud/server/internal/db"
+	"github.com/5120212727/green-agent-cloud/server/internal/model"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+)
+
+type fakeRuntime struct{}
+
+func (fakeRuntime) ExecuteRun(_ context.Context, req *pb.RunRequest, emit func(*pb.RunEvent) error) error {
+	for seq, kind := range []string{"run.created", "run.started", "step.started", "run.completed"} {
+		ev := &pb.RunEvent{EventId: uuid.NewString(), RunId: req.RunId, Sequence: int64(seq + 1), EventType: kind, Payload: []byte(`{}`), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+		if err := emit(ev); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (fakeRuntime) CancelRun(context.Context, string, string) (bool, error) { return true, nil }
+
+type response struct {
+	code int
+	body map[string]any
+}
+
+func request(h http.Handler, method, path, token, body string) response {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var out map[string]any
+	if rec.Body.Len() > 0 {
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	}
+	return response{rec.Code, out}
+}
+
+func TestPhaseTwoFlow(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("set TEST_DATABASE_URL to an isolated disposable PostgreSQL database")
+	}
+	gdb, err := db.Open(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := gdb.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	New(gdb, fakeRuntime{}, slog.New(slog.NewTextHandler(os.Stderr, nil)), t.TempDir()).Register(router)
+	suffix := uuid.NewString()
+	email := "phase2-" + suffix + "@example.com"
+	registered := request(router, http.MethodPost, "/api/v1/auth/register", "", `{"username":"Alice","email":"`+email+`","password":"correct horse battery"}`)
+	if registered.code != 201 {
+		t.Fatalf("register: %d %v", registered.code, registered.body)
+	}
+	if _, ok := registered.body["password_hash"]; ok {
+		t.Fatal("registration exposed password hash")
+	}
+	login := request(router, http.MethodPost, "/api/v1/auth/login", "", `{"email":"`+email+`","password":"correct horse battery"}`)
+	if login.code != 200 {
+		t.Fatalf("login: %d %v", login.code, login.body)
+	}
+	token, _ := login.body["token"].(string)
+	if token == "" {
+		t.Fatal("missing bearer token")
+	}
+	wrong := request(router, http.MethodPost, "/api/v1/auth/login", "", `{"email":"`+email+`","password":"wrong password"}`)
+	if wrong.code != 401 {
+		t.Fatalf("wrong password status %d", wrong.code)
+	}
+	created := request(router, http.MethodPost, "/api/v1/projects", token, `{"name":"sample"}`)
+	if created.code != 201 {
+		t.Fatalf("project: %d %v", created.code, created.body)
+	}
+	project := created.body["id"].(string)
+	projectList := request(router, http.MethodGet, "/api/v1/projects", token, "")
+	if projectList.code != 200 {
+		t.Fatalf("projects: %d", projectList.code)
+	}
+	first := request(router, http.MethodPost, "/api/v1/projects/"+project+"/tasks", token, `{"prompt":"Say done","idempotency_key":"`+suffix+`"}`)
+	second := request(router, http.MethodPost, "/api/v1/projects/"+project+"/tasks", token, `{"prompt":"Changed request","idempotency_key":"`+suffix+`"}`)
+	if first.code != 201 || second.code != 200 {
+		t.Fatalf("task idempotency: %d %d %v", first.code, second.code, second.body)
+	}
+	if first.body["task_id"] != second.body["task_id"] || first.body["run_id"] != second.body["run_id"] {
+		t.Fatal("idempotent retry created a different task/run")
+	}
+	taskID := first.body["task_id"].(string)
+	runID := first.body["run_id"].(string)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		r := request(router, http.MethodGet, "/api/v1/runs/"+runID, token, "")
+		if r.body["status"] == string(model.StatusCompleted) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	completed := request(router, http.MethodGet, "/api/v1/runs/"+runID, token, "")
+	if completed.body["status"] != string(model.StatusCompleted) {
+		t.Fatalf("run not completed: %v", completed.body)
+	}
+	events := request(router, http.MethodGet, "/api/v1/runs/"+runID+"/events?after=2", token, "")
+	if events.code != 200 || len(events.body["events"].([]any)) != 2 {
+		t.Fatalf("event replay: %d %v", events.code, events.body)
+	}
+	other := request(router, http.MethodPost, "/api/v1/auth/register", "", `{"username":"Bob","email":"other-`+suffix+`@example.com","password":"correct horse battery"}`)
+	if other.code != 201 {
+		t.Fatalf("second user: %d", other.code)
+	}
+	otherLogin := request(router, http.MethodPost, "/api/v1/auth/login", "", `{"email":"other-`+suffix+`@example.com","password":"correct horse battery"}`)
+	otherToken := otherLogin.body["token"].(string)
+	for _, path := range []string{"/api/v1/projects/" + project, "/api/v1/tasks/" + taskID, "/api/v1/runs/" + runID, "/api/v1/runs/" + runID + "/events"} {
+		r := request(router, http.MethodGet, path, otherToken, "")
+		if r.code != 404 {
+			t.Fatalf("another user accessed %s: %d", path, r.code)
+		}
+	}
+	loggedOut := request(router, http.MethodPost, "/api/v1/auth/logout", token, "")
+	if loggedOut.code != 204 {
+		t.Fatalf("logout: %d", loggedOut.code)
+	}
+	revoked := request(router, http.MethodGet, "/api/v1/projects", token, "")
+	if revoked.code != 401 {
+		t.Fatalf("revoked token: %d", revoked.code)
+	}
+}

@@ -103,6 +103,38 @@ class TestExecuteBridge:
         assert events
         assert all(e.run_id == "run-abc" for e in events)
 
+    def test_runner_streams_events_while_provider_is_waiting(self) -> None:
+        import threading
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingProvider:
+            model = "fake"
+
+            def respond(self, messages: Any, tools: Any = None) -> Any:
+                entered.set()
+                assert release.wait(timeout=2)
+                return reply(FakeMessage("done"))
+
+        events = execute(
+            run_id="live-run",
+            task_id="",
+            workspace=".",
+            prompt="hi",
+            model="fake",
+            max_steps=30,
+            provider=BlockingProvider(),
+            registry={},
+        )
+        assert next(events).event_type == "run.created"
+        assert next(events).event_type == "run.started"
+        assert next(events).event_type == "step.started"
+        assert entered.wait(timeout=1)
+        release.set()
+        remaining = list(events)
+        assert remaining[-1].event_type == "run.completed"
+
     def test_stop_callback_cancels_the_run(self) -> None:
         call = tool_call("c1", "echo", {})
         provider = FakeProvider([reply(FakeMessage(None, [call]))] * 5)
@@ -163,7 +195,14 @@ class TestAgentRuntimeService:
         finally:
             server.stop(grace=0.1)
 
-    def test_execute_run_streams_events(self, channel) -> None:
+    def test_execute_run_streams_events(self, channel, monkeypatch) -> None:
+        from runtime.server.service import AgentRuntimeService
+
+        monkeypatch.setattr(
+            AgentRuntimeService,
+            "_get_provider",
+            lambda self: FakeProvider([reply(FakeMessage("done"))]),
+        )
         stub = pbgrpc.AgentRuntimeStub(channel)
         events = list(
             stub.ExecuteRun(
@@ -177,13 +216,12 @@ class TestAgentRuntimeService:
                 )
             )
         )
-        # The servicer builds a real provider from config.py, which is absent
-        # in CI; the run therefore fails fast rather than streaming a full
-        # happy path. What matters here is that the stream yields a terminal
-        # event (run.failed) and closes cleanly, proving the RPC round-trips.
         assert events
         assert events[0].event_type == "run.created"
-        assert events[-1].event_type in {"run.failed", "run.completed"}
+        assert events[-1].event_type == "run.completed"
+        assert [event.sequence for event in events] == list(
+            range(1, len(events) + 1)
+        )
 
     def test_cancel_unknown_run_is_accepted_false(self, channel) -> None:
         stub = pbgrpc.AgentRuntimeStub(channel)

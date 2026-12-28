@@ -1,104 +1,61 @@
 # Green Agent Cloud — Go API 控制面
 
-Go 实现的 HTTP 控制面,通过 gRPC 调用 Python Agent Runtime,并用 PostgreSQL
-持久化任务、运行记录与事件账本。这是「后端 + Agent 平台」的最小闭环。
+Go Gin API 负责用户、项目、任务、运行记录和事件账本，并通过 gRPC 调用 Python Agent Runtime。
 
-## 架构
+## 当前能力
 
-```text
-HTTP 客户端
-   │  POST /api/v1/tasks  GET /api/v1/runs/{id}  ...
-   ▼
-Gin API (server/)
-   │  gRPC: AgentRuntime.ExecuteRun(stream RunEvent) / CancelRun
-   ▼
-Python Agent Runtime (runtime/)
-   │  结构化事件流
-   ▼
-RunEvent -> PostgreSQL (JSONB payload)
-```
+- `POST /api/v1/auth/register` 注册用户
+- `POST /api/v1/auth/login` 登录并取得 Bearer Token
+- `POST /api/v1/auth/logout` 使当前 Token 失效
+- 项目增删改查，所有项目按 owner 隔离
+- `POST /api/v1/projects/{project_id}/tasks` 创建任务和 Run
+- `GET /api/v1/projects/{project_id}/tasks`、`GET /api/v1/tasks/{task_id}` 查询任务
+- `GET /api/v1/tasks/{task_id}/runs` 查询运行记录
+- `GET /api/v1/runs/{run_id}` 查询状态
+- `GET /api/v1/runs/{run_id}/events?after=N` 查询并重放事件
+- `POST /api/v1/runs/{run_id}/cancel` 取消运行
+- 相同项目中的 `idempotency_key` 重复提交会返回原 Task 和 Run
+- Runtime 事件逐条到达后，和 Run 状态在同一个数据库事务中写入
 
-## 目录结构
+## 启动
 
-```text
-server/
-  cmd/api/main.go           入口:配置、DB、gRPC client、Gin 启动
-  internal/
-    config/config.go        环境变量配置(HTTP_ADDR/DATABASE_URL/RUNTIME_ADDR)
-    db/db.go                PostgreSQL 连接 + GORM AutoMigrate
-    model/model.go          Task / Run / RunEvent 领域模型
-    runtime/client.go       gRPC client:ExecuteRun(stream) / CancelRun
-    api/handlers.go         HTTP handlers 与路由
-  gen/agentruntime/v1/      protoc 生成的 gRPC 代码(构建产物,由 proto 生成)
-```
+需要 PostgreSQL 和 Python Runtime gRPC 服务。
 
-## 依赖
+```powershell
+$env:DATABASE_URL = "postgres://green:green@localhost:5432/green_agent?sslmode=disable"
+$env:RUNTIME_ADDR = "localhost:50051"
+$env:HTTP_ADDR = "127.0.0.1:8080"
+$env:WORKSPACE_ROOT = "./workspaces"
 
-- Go 1.26+
-- PostgreSQL(默认 `postgres://green:green@localhost:5432/green_agent`)
-- 一个可连接的 Python Agent Runtime gRPC 服务(默认 `localhost:50051`)
-
-## 运行
-
-```bash
-# 配置环境变量(可选,有默认值)
-export DATABASE_URL="postgres://green:green@localhost:5432/green_agent?sslmode=disable"
-export RUNTIME_ADDR="localhost:50051"
-export HTTP_ADDR=":8080"
-
-cd server
+python -m runtime.server
 go run ./cmd/api
 ```
 
-首次启动会通过 GORM AutoMigrate 自动建表(`tasks`、`runs`、`run_events`)。
+API 启动时执行 `server/internal/db/migrations/*.sql`。迁移版本记录在 `schema_migrations`，首次升级会保留原有 Task、Run 和 Event。没有项目归属的旧任务不会被自动分配给新用户。
 
-## API
-
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| `POST` | `/api/v1/tasks` | 创建任务并启动一次运行,返回 `{task_id, run_id}` |
-| `GET` | `/api/v1/runs/{id}` | 查询运行状态 |
-| `GET` | `/api/v1/runs/{id}/events` | 查询历史事件(可选 `?after=sequence` 增量重放) |
-| `POST` | `/api/v1/runs/{id}/cancel` | 取消运行 |
-
-### 创建任务
-
-```bash
-curl -X POST http://localhost:8080/api/v1/tasks \
-  -H 'Content-Type: application/json' \
-  -d '{"workspace": "/path/to/project", "prompt": "run the tests", "model": "", "max_steps": 30}'
-```
-
-响应:
+## 任务请求
 
 ```json
-{ "task_id": "…", "run_id": "…" }
+{
+  "title": "修复登录并发问题",
+  "prompt": "修复登录接口的并发问题，并补充单元测试。",
+  "branch": "agent/fix-login-race",
+  "model": "",
+  "max_steps": 30,
+  "idempotency_key": "login-race-001"
+}
 ```
 
-任务与运行先落库,随后异步启动 Runtime 并消费事件流;HTTP 响应不等待运行结束。
+工作区由服务端根据 `WORKSPACE_ROOT/user/project/run` 生成。客户端不能直接提交主机路径。
 
-### 查询事件(支持断点重放)
+## 测试
 
-```bash
-curl 'http://localhost:8080/api/v1/runs/{run_id}/events?after=0'
+```powershell
+# Go 编译、单元测试和 vet
+go test ./...
+go vet ./...
+
+# 需要临时 PostgreSQL 时运行集成测试
+$env:TEST_DATABASE_URL = "postgres://postgres:password@127.0.0.1:5432/green_test?sslmode=disable"
+go test ./internal/db ./internal/api -run 'Test(MigrateFromLegacySchema|PhaseTwoFlow)' -v
 ```
-
-## 生成 gRPC 代码
-
-`gen/` 下的代码由 `proto/agent_runtime.proto` 生成,不要手改。重新生成:
-
-```bash
-# 需先安装 protoc + protoc-gen-go + protoc-gen-go-grpc
-protoc -I proto \
-  --go_out=server --go_opt=module=github.com/5120212727/green-agent-cloud/server \
-  --go-grpc_out=server --go-grpc_opt=module=github.com/5120212727/green-agent-cloud/server \
-  proto/agent_runtime.proto
-```
-
-## 尚未实现(后续阶段)
-
-- Python Runtime 的 gRPC server 端(当前只有契约与 Go client)
-- 用户认证与登录
-- RabbitMQ / Worker / Redis 租约
-- SSE 实时推送、断线重放
-- 多 Agent、RAG、MCP

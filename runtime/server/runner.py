@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
+import threading
 from collections.abc import Callable, Iterator
 
 from agent.agent import AgentError, run_agent
@@ -43,13 +45,19 @@ log = logging.getLogger("runtime.server.runner")
 
 
 class _SinkAdapter(EventSink):
-    """Captures a run's events and exposes them as protobuf ``RunEvent``s."""
+    """Pushes each domain event across the live gRPC event queue."""
 
-    def __init__(self) -> None:
-        self.events: list[AgentEvent] = []
+    def __init__(
+        self, events: queue.Queue[AgentEvent | BaseException | None]
+    ) -> None:
+        self.events = events
+        self.last_sequence = 0
+        self.last_event: AgentEvent | None = None
 
     def emit(self, event: AgentEvent) -> None:
-        self.events.append(event)
+        self.last_sequence = event.sequence
+        self.last_event = event
+        self.events.put(event)
 
 
 def _event_to_proto(event: AgentEvent) -> pb.RunEvent:
@@ -105,41 +113,62 @@ def execute(
         auto_approve=auto_approve,
     )
 
-    sink = _SinkAdapter()
-    try:
-        run_agent(
-            prompt,
-            provider=provider,
-            registry=registry,
-            permissions=permissions,
-            max_steps=max_steps or 30,
-            run_id=run_id,
-            sink=sink,
-            stop=stop,
-        )
-    except AgentError as error:
-        # The loop already emitted run.failed / run.cancelled for the cases
-        # it recognises; a stray AgentError (e.g. "Stopped by user" without a
-        # ledger) is surfaced here so the stream still closes with a failure.
-        log.info("run %s ended abnormally: %s", run_id, error)
-    except Exception as error:  # noqa: BLE001 - boundary of the run
-        log.exception("run %s crashed", run_id)
-        # The run may have ended without a terminal event; synthesize one so
-        # the control plane always observes a terminal state.
-        sink.events.append(
-            AgentEvent(
-                run_id=run_id,
-                sequence=len(sink.events) + 1,
-                event_type=EventType.RUN_FAILED,
-                payload={
-                    "error": str(error),
-                    "error_type": type(error).__name__,
-                },
-            )
-        )
+    events: queue.Queue[AgentEvent | BaseException | None] = queue.Queue()
+    sink = _SinkAdapter(events)
 
-    for event in sink.events:
-        yield _event_to_proto(event)
+    def run() -> None:
+        try:
+            run_agent(
+                prompt,
+                provider=provider,
+                registry=registry,
+                permissions=permissions,
+                max_steps=max_steps or 30,
+                run_id=run_id,
+                sink=sink,
+                stop=stop,
+            )
+        except AgentError as error:
+            # Expected run failures already have a structured terminal event.
+            # Report a bare AgentError to the gRPC transport as a failure.
+            # Expected failures already emitted a structured terminal event.
+            log.info("run %s ended: %s", run_id, error)
+        except BaseException as error:  # noqa: BLE001 - worker boundary
+            log.exception("run %s crashed", run_id)
+            terminal = {
+                EventType.RUN_COMPLETED,
+                EventType.RUN_FAILED,
+                EventType.RUN_CANCELLED,
+            }
+            if (
+                sink.last_event is None
+                or sink.last_event.event_type not in terminal
+            ):
+                events.put(
+                    AgentEvent(
+                        run_id=run_id,
+                        sequence=sink.last_sequence + 1,
+                        event_type=EventType.RUN_FAILED,
+                        payload={
+                            "error": str(error),
+                            "error_type": type(error).__name__,
+                        },
+                    )
+                )
+        finally:
+            events.put(None)
+
+    worker = threading.Thread(
+        target=run, name=f"agent-run-{run_id}", daemon=True
+    )
+    worker.start()
+    while True:
+        item = events.get()
+        if item is None:
+            return
+        if isinstance(item, BaseException):
+            raise item
+        yield _event_to_proto(item)
 
 
 def build_provider(model: str | None = None) -> Provider:

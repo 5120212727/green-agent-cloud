@@ -1,0 +1,178 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+
+	pb "github.com/5120212727/green-agent-cloud/server/gen/agentruntime/v1"
+	"github.com/5120212727/green-agent-cloud/server/internal/model"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+var finalStatuses = []model.RunStatus{model.StatusCompleted, model.StatusCancelled, model.StatusFailed, model.StatusTimeout}
+
+func terminal(status model.RunStatus) bool { return slices.Contains(finalStatuses, status) }
+
+// Project source is provisioned by the server operator. A request never selects a host path.
+func prepareWorkspace(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		return err
+	}
+	source := filepath.Join(filepath.Dir(path), "source")
+	info, err := os.Lstat(source)
+	if errors.Is(err, os.ErrNotExist) {
+		// New projects may start empty. A future provisioning worker can
+		// populate the sibling source directory before a run begins.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("project source must be a real directory")
+	}
+	return os.CopyFS(path, os.DirFS(source))
+}
+
+func (s *Server) startRun(run model.Run) {
+	err := prepareWorkspace(run.Workspace)
+	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		req := &pb.RunRequest{RunId: run.ID.String(), TaskId: run.TaskID.String(), Workspace: run.Workspace, Prompt: run.Prompt, Model: run.Model, MaxSteps: int32(run.MaxSteps)}
+		err = s.rt.ExecuteRun(ctx, req, func(ev *pb.RunEvent) error {
+			rec, err := decodeEvent(run.ID, ev)
+			if err != nil {
+				return err
+			}
+			return s.appendEvent(rec)
+		})
+		if ctx.Err() == context.DeadlineExceeded {
+			err = context.DeadlineExceeded
+		}
+	}
+	if err == nil {
+		return
+	}
+	s.log.Error("run interrupted", "run_id", run.ID, "error", err)
+	// A control-plane failure is distinct from a runtime lifecycle event.
+	kind := "control.failed"
+	if errors.Is(err, context.DeadlineExceeded) {
+		kind = "control.timeout"
+	} else if errors.Is(err, context.Canceled) {
+		kind = "control.cancelled"
+	}
+	rec := model.RunEvent{ID: uuid.New(), RunID: run.ID, EventType: kind, CreatedAt: time.Now().UTC(), Payload: json.RawMessage(`{"error":"run interrupted before terminal event"}`)}
+	if err := s.appendEvent(rec); err != nil {
+		s.log.Error("record run failure", "run_id", run.ID, "error", err)
+	}
+}
+
+func decodeEvent(id uuid.UUID, ev *pb.RunEvent) (model.RunEvent, error) {
+	eventID, err := uuid.Parse(ev.EventId)
+	if err != nil || eventID == uuid.Nil || ev.RunId != id.String() || ev.Sequence < 1 || ev.EventType == "" || ev.EventType == "control.failed" || ev.EventType == "control.timeout" || !json.Valid(ev.Payload) {
+		return model.RunEvent{}, errors.New("invalid runtime event")
+	}
+	created, err := time.Parse(time.RFC3339Nano, ev.CreatedAt)
+	if err != nil {
+		return model.RunEvent{}, err
+	}
+	rec := model.RunEvent{ID: eventID, RunID: id, Sequence: ev.Sequence, EventType: ev.EventType, CreatedAt: created, Payload: ev.Payload}
+	if ev.StepId != "" {
+		rec.StepID = &ev.StepId
+	}
+	return rec, nil
+}
+
+func transition(from model.RunStatus, kind string) (model.RunStatus, error) {
+	if terminal(from) {
+		return from, errors.New("run already finished")
+	}
+	switch kind {
+	case "run.created":
+		if from == model.StatusPending {
+			return from, nil
+		}
+	case "run.started":
+		if from == model.StatusPending {
+			return model.StatusRunning, nil
+		}
+	case "run.completed":
+		if from == model.StatusRunning {
+			return model.StatusCompleted, nil
+		}
+	case "run.failed", "control.failed":
+		return model.StatusFailed, nil
+	case "run.cancelled":
+		return model.StatusCancelled, nil
+	case "run.timeout", "control.timeout":
+		return model.StatusTimeout, nil
+	case "control.cancelled":
+		return model.StatusCancelled, nil
+	default:
+		if from == model.StatusRunning {
+			return from, nil
+		}
+	}
+	return from, fmt.Errorf("invalid event %s while %s", kind, from)
+}
+
+// Serialize sequence checks and commit the event, Run and Task together.
+func (s *Server) appendEvent(rec model.RunEvent) error {
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		var run model.Run
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&run, "id = ?", rec.RunID).Error; err != nil {
+			return err
+		}
+		var next int64
+		if err := tx.Raw("SELECT COALESCE(MAX(sequence),0)+1 FROM run_events WHERE run_id=?", run.ID).Scan(&next).Error; err != nil {
+			return err
+		}
+		if rec.Sequence == 0 {
+			rec.Sequence = next
+		} else if rec.Sequence != next || (rec.EventType == "run.created" && next != 1) {
+			return errors.New("unexpected event sequence")
+		}
+		status, err := transition(run.Status, rec.EventType)
+		if err != nil {
+			return err
+		}
+		if err := tx.Create(&rec).Error; err != nil {
+			return err
+		}
+		if status == run.Status {
+			return nil
+		}
+		changes := map[string]any{"status": status}
+		if status == model.StatusRunning {
+			changes["started_at"] = rec.CreatedAt
+		}
+		if terminal(status) {
+			changes["finished_at"] = rec.CreatedAt
+		}
+		if status == model.StatusFailed || status == model.StatusTimeout {
+			var detail struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Payload, &detail); err != nil {
+				return err
+			}
+			changes["error"] = detail.Error
+		}
+		if err := tx.Model(&run).Updates(changes).Error; err != nil {
+			return err
+		}
+		return tx.Model(&model.Task{}).Where("id = ?", run.TaskID).Update("status", status).Error
+	})
+}

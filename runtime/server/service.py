@@ -56,6 +56,8 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
     def _register(self, run_id: str) -> threading.Event:
         event = threading.Event()
         with self._cancels_lock:
+            if run_id in self._cancels:
+                raise ValueError(f"run {run_id} is already active")
             self._cancels[run_id] = event
         return event
 
@@ -76,7 +78,11 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
             )
             return
 
-        cancel_event = self._register(run_id)
+        try:
+            cancel_event = self._register(run_id)
+        except ValueError as error:
+            context.abort(grpc.StatusCode.ALREADY_EXISTS, str(error))
+            return
         try:
             provider = self._get_provider()
             model = request.model or provider.model
@@ -95,7 +101,7 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
                 provider=provider,
                 registry=registry,
                 auto_approve=self._auto_approve,
-                stop=cancel_event.is_set,
+                stop=lambda: cancel_event.is_set() or not context.is_active(),
             )
             yield from events
         finally:

@@ -1,15 +1,13 @@
 // Package runtime is the control plane's client to the Python Agent Runtime.
 //
 // It wraps the generated gRPC stub and turns the server-streaming ExecuteRun
-// into a Go channel of *agentruntimev1.RunEvent, so the HTTP layer can
+// into a callback, so the HTTP layer can
 // consume events and persist them without knowing about gRPC details.
 package runtime
 
 import (
 	"context"
 	"fmt"
-	"io"
-	"log/slog"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -43,42 +41,28 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
-// ExecuteRun starts a run and returns a channel of events, a cancel function,
-// and any immediate dial/stream error. The channel is closed by the sender
-// when the stream ends (terminal event or EOF); the caller ranges over it.
-//
-// The returned cancel function tears down the stream client-side.
-func (c *Client) ExecuteRun(ctx context.Context, req *agentruntimev1.RunRequest) (
-	<-chan *agentruntimev1.RunEvent,
-	func(),
-	error,
-) {
-	streamCtx, cancel := context.WithCancel(ctx)
-	stream, err := c.client.ExecuteRun(streamCtx, req)
+// ExecuteRun reads synchronously in the run goroutine. Propagate both Recv
+// errors and storage failures, cancelling the RPC if the consumer exits.
+func (c *Client) ExecuteRun(ctx context.Context, req *agentruntimev1.RunRequest, consume func(*agentruntimev1.RunEvent) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := c.client.ExecuteRun(ctx, req)
 	if err != nil {
-		cancel()
-		return nil, nil, fmt.Errorf("execute run: %w", err)
+		return err
 	}
-
-	events := make(chan *agentruntimev1.RunEvent)
-
-	go func() {
-		defer close(events)
-		for {
-			ev, err := stream.Recv()
-			if err == io.EOF {
-				return
-			}
-			if err != nil {
-				slog.Error("runtime event stream ended with error",
-					"run_id", req.GetRunId(), "error", err)
-				return
-			}
-			events <- ev
+	for {
+		ev, err := stream.Recv()
+		if err != nil {
+			return err
 		}
-	}()
-
-	return events, cancel, nil
+		if err := consume(ev); err != nil {
+			return err
+		}
+		switch ev.EventType {
+		case "run.completed", "run.failed", "run.cancelled", "run.timeout":
+			return nil
+		}
+	}
 }
 
 // CancelRun asks the Runtime to cancel an in-flight run. It returns whether

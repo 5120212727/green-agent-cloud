@@ -6,6 +6,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"path/filepath"
 
 	"github.com/gin-gonic/gin"
 
@@ -36,7 +37,12 @@ func main() {
 	log.Info("runtime client ready", "addr", cfg.RuntimeAddr)
 
 	router := gin.Default()
-	api.New(gdb, rt, log).Register(router)
+	root, err := filepath.Abs(cfg.WorkspaceRoot)
+	if err != nil {
+		log.Error("workspace root", "error", err)
+		os.Exit(1)
+	}
+	api.New(gdb, rt, log, root).Register(router)
 
 	log.Info("http listening", "addr", cfg.HTTPAddr)
 	if err := router.Run(cfg.HTTPAddr); err != nil {

@@ -25,7 +25,9 @@ def load() -> ServerConfig:
     """Read configuration from the environment, applying defaults."""
     return ServerConfig(
         listen_addr=_getenv("RUNTIME_LISTEN_ADDR", "localhost:50051"),
-        auto_approve=_getenv("RUNTIME_AUTO_APPROVE", "") in {"1", "true", "yes"},
+        auto_approve=(
+            _getenv("RUNTIME_AUTO_APPROVE", "") in {"1", "true", "yes"}
+        ),
         max_workers=_getint("RUNTIME_MAX_WORKERS", 8),
     )
 

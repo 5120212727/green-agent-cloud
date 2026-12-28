@@ -8,6 +8,7 @@ import (
 
 // Config holds every knob the API server needs to start.
 type Config struct {
+	WorkspaceRoot string
 	// HTTPAddr is the listen address for the Gin HTTP server.
 	HTTPAddr string
 
@@ -23,9 +24,10 @@ type Config struct {
 // values that are not set.
 func Load() Config {
 	return Config{
-		HTTPAddr:    getenv("HTTP_ADDR", ":8080"),
-		DatabaseURL: getenv("DATABASE_URL", "postgres://green:green@localhost:5432/green_agent?sslmode=disable"),
-		RuntimeAddr: getenv("RUNTIME_ADDR", "localhost:50051"),
+		WorkspaceRoot: getenv("WORKSPACE_ROOT", "./workspaces"),
+		HTTPAddr:      getenv("HTTP_ADDR", "127.0.0.1:8080"),
+		DatabaseURL:   getenv("DATABASE_URL", "postgres://green:green@localhost:5432/green_agent?sslmode=disable"),
+		RuntimeAddr:   getenv("RUNTIME_ADDR", "localhost:50051"),
 	}
 }
 

@@ -189,6 +189,16 @@ class Provider:
         self._log = log
         self._sleep = sleep
 
+    def for_run(self, model: str) -> Provider:
+        """Share the transport, never the mutable model selection."""
+        return Provider(
+            model=model or self.model,
+            fallbacks=self.fallbacks,
+            client=self._client,
+            log=self._log,
+            sleep=self._sleep,
+        )
+
     def respond(
         self,
         messages: Sequence[dict[str, Any]],

@@ -83,6 +83,11 @@ class TestExecuteBridge:
         assert kinds[-1] == "run.completed"
         assert "tool.called" in kinds
         assert "tool.completed" in kinds
+        first_step = events[kinds.index("step.started")].step_id
+        assert first_step
+        assert {
+            e.step_id for e in events if e.event_type.startswith("tool.")
+        } == {first_step}
         # sequence is contiguous across the bridge
         assert [e.sequence for e in events] == list(range(1, len(events) + 1))
 
@@ -203,7 +208,7 @@ class TestAgentRuntimeService:
         monkeypatch.setattr(
             AgentRuntimeService,
             "_get_provider",
-            lambda self: FakeProvider([reply(FakeMessage("done"))]),
+            lambda self, model: FakeProvider([reply(FakeMessage("done"))]),
         )
         stub = pbgrpc.AgentRuntimeStub(channel)
         events = list(
@@ -225,6 +230,49 @@ class TestAgentRuntimeService:
             range(1, len(events) + 1)
         )
 
+    def test_concurrent_models(self, channel, monkeypatch):
+        import threading
+        from types import SimpleNamespace
+
+        from agent.llm import Provider
+
+        barrier = threading.Barrier(2)
+        seen = []
+
+        def create(*, model, **kwargs):
+            seen.append(model)
+            if model in ("one", "two"):
+                barrier.wait(5)
+            if model == "one":
+                err = RuntimeError("busy")
+                err.status_code = 503
+                raise err
+            return reply(FakeMessage("done"))
+
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        template = Provider(
+            model="default", fallbacks=["backup"], client=client
+        )
+        monkeypatch.setattr(
+            "runtime.server.runner.build_provider", lambda: template
+        )
+        stub = pbgrpc.AgentRuntimeStub(channel)
+        streams = {
+            m: stub.ExecuteRun(
+                pb.RunRequest(run_id=m, model=m, prompt="go"), timeout=10
+            )
+            for m in ("one", "two")
+        }
+        for model, stream in streams.items():
+            events = list(stream)
+            assert events[-1].event_type == "run.completed"
+            step = next(e for e in events if e.event_type == "step.started")
+            assert json.loads(step.payload)["model"] == model
+        assert sorted(seen) == ["backup", "one", "two"]
+        assert template.model == "default"
+
     def test_cancel_under_load(self, channel, monkeypatch):
         import threading
 
@@ -242,7 +290,7 @@ class TestAgentRuntimeService:
                 return reply(FakeMessage(None, [tool_call("id", "echo", {})]))
 
         monkeypatch.setattr(
-            AgentRuntimeService, "_get_provider", lambda self: Blocked()
+            AgentRuntimeService, "_get_provider", lambda self, model: Blocked()
         )
         stub = pbgrpc.AgentRuntimeStub(channel)
         streams = [

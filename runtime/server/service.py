@@ -45,14 +45,14 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
 
     # -- provider ----------------------------------------------------------
 
-    def _get_provider(self) -> Provider:
-        """Lazily build and cache the shared provider (one per process)."""
+    def _get_provider(self, model: str) -> Provider:
+        """Cache a template and return a new provider for every run."""
         with self._provider_lock:
             if self._provider is None:
                 from runtime.server.runner import build_provider
 
                 self._provider = build_provider()
-            return self._provider
+            return self._provider.for_run(model)
 
     # -- registry ----------------------------------------------------------
 
@@ -92,8 +92,7 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
             context.abort(grpc.StatusCode.ALREADY_EXISTS, str(error))
             return
         try:
-            provider = self._get_provider()
-            model = request.model or provider.model
+            provider = self._get_provider(request.model)
 
             from runtime.server.runner import build_registry
 
@@ -104,7 +103,7 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
                 task_id=request.task_id,
                 workspace=request.workspace or ".",
                 prompt=request.prompt,
-                model=model,
+                model=provider.model,
                 max_steps=request.max_steps,
                 provider=provider,
                 registry=registry,

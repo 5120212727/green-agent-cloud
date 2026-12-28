@@ -99,13 +99,14 @@ def execute(
 ) -> Iterator[pb.RunEvent]:
     """Run one task and yield its events as protobuf ``RunEvent`` messages.
 
-    ``provider`` and ``registry`` are pre-built by the caller so the gRPC
-    server can share a single provider across runs (and, later, bound
-    concurrency). The sink captures events as they are emitted and each is
+    Each run has a separate provider and registry. The sink captures
+    events as they are emitted and each is
     converted to protobuf and yielded; the generator ends when the run
     reaches a terminal state or the loop raises. ``stop`` is polled before
     each step; returning True cancels the run (``run.cancelled`` is emitted).
     """
+    if model:
+        provider.model = model
     workspace_obj = Workspace(workspace)
     permissions = Permissions(
         workspace_obj,

@@ -266,8 +266,9 @@ def run_agent(
         if on_event is not None:
             on_event({"type": kind, **data})
         if ledger is not None:
-            _emit_structured(ledger, kind, data)
+            _emit_structured(ledger, kind, {**data, "step_id": step_id})
 
+    step_id: str | None = None
     messages = initial_messages(task, instructions, prior_messages)
 
     def check_stop(pending: Sequence[object] = ()) -> None:
@@ -404,6 +405,7 @@ def _emit_structured(ledger: object, kind: str, data: dict[str, Any]) -> None:
                 "args": data.get("args"),
                 "args_text": data.get("args_text"),
             },
+            step_id=data.get("step_id"),
         )
     elif kind == "result":
         status = data.get("status")
@@ -415,9 +417,11 @@ def _emit_structured(ledger: object, kind: str, data: dict[str, Any]) -> None:
                 "status": status,
                 "preview": data.get("preview"),
             },
+            step_id=data.get("step_id"),
         )
         if status == ToolStatus.DENIED.value:
             ledger_emit(
                 EventType.APPROVAL_REJECTED,
                 {"call_id": data.get("call_id"), "name": data.get("name")},
+                step_id=data.get("step_id"),
             )

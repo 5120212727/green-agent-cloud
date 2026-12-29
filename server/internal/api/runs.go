@@ -80,6 +80,10 @@ func (s *Server) streamEvents(c *gin.Context) {
 		s.failure(c, err)
 		return
 	}
+	if !s.sessionActive(c.Request.Context(), session) {
+		unauthorized(c)
+		return
+	}
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
@@ -89,7 +93,6 @@ func (s *Server) streamEvents(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "streaming unsupported"})
 		return
 	}
-	started := false
 	write := func(batch []model.RunEvent) error {
 		for _, event := range batch {
 			data, err := json.Marshal(event)
@@ -100,9 +103,10 @@ func (s *Server) streamEvents(c *gin.Context) {
 				return err
 			}
 			after = event.Sequence
-			started = true
 		}
-		flusher.Flush()
+		if len(batch) > 0 {
+			flusher.Flush()
+		}
 		return nil
 	}
 	terminal := func() bool {
@@ -122,17 +126,16 @@ func (s *Server) streamEvents(c *gin.Context) {
 			return
 		case <-time.After(100 * time.Millisecond):
 		}
-		if !s.sessionActive(c.Request.Context(), session) {
-			return
-		}
 		if err := s.db.WithContext(c.Request.Context()).First(&run, "id = ?", run.ID).Error; err != nil {
-			if !started {
-				s.failure(c, err)
-			}
 			return
 		}
 		events = nil
 		if err := s.db.WithContext(c.Request.Context()).Where("run_id = ? AND sequence > ?", run.ID, after).Order("sequence ASC").Find(&events).Error; err != nil {
+			return
+		}
+		// Recheck authorization after all blocking reads and immediately before
+		// sending this batch, closing the revocation window around the query.
+		if !s.sessionActive(c.Request.Context(), session) {
 			return
 		}
 	}

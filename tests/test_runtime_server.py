@@ -357,7 +357,11 @@ class TestAgentRuntimeService:
         from runtime.server import runner
 
         calls = []
-        tool = make_tool("write", lambda args: calls.append(args) or "ok", True)
+        tool = make_tool(
+            "write",
+            lambda args: calls.append(args) or "Created private-path.txt",
+            True,
+        )
         monkeypatch.setattr(runner, "build_registry", lambda _: {"write": tool})
         call = tool_call("c1", "write", {"content": "private-marker"})
         provider = FakeProvider(
@@ -421,6 +425,9 @@ class TestAgentRuntimeService:
                         )
                     rest = list(stream)
                     assert rest[0].event_type == "tool.completed"
+                    assert all(
+                        b"private-path.txt" not in e.payload for e in rest
+                    )
                     assert json.loads(rest[0].payload)["status"] == (
                         "ok" if mode == "approved" else "denied"
                     )
@@ -435,6 +442,21 @@ class TestAgentRuntimeService:
             responses.put(None)
             stream.cancel()
 
+    @pytest.mark.parametrize("auto", [False, True])
+    def test_guarded_requires_bridge_before_provider(
+        self, channel, service, monkeypatch, auto
+    ):
+        providers = []
+        monkeypatch.setattr(service, "_auto_approve", auto)
+        monkeypatch.setattr(service, "_get_provider", providers.append)
+        stub = pbgrpc.AgentRuntimeStub(channel)
+        legacy = pb.RunRequest(run_id="legacy", workspace=".", prompt="edit")
+        stream = stub.ExecuteGuarded(
+            iter([legacy, pb.RunRequest(run_id="legacy")]), timeout=3
+        )
+        assert stream.code() == grpc.StatusCode.FAILED_PRECONDITION
+        assert not providers
+
     def test_tool_ack_cannot_start_run(self, channel, service, monkeypatch):
         providers = []
 
@@ -444,7 +466,9 @@ class TestAgentRuntimeService:
 
         monkeypatch.setattr(service, "_get_provider", provider)
         stub = pbgrpc.AgentRuntimeStub(channel)
-        request = pb.RunRequest(run_id="startup", prompt="hello")
+        request = pb.RunRequest(
+            interactive_approval=True, run_id="startup", prompt="hello"
+        )
         invalid = pb.RunRequest(run_id="startup", tool_event_id="unrelated")
         for _ in range(4):  # More than the fixture's stream and run limits.
             stream = stub.ExecuteGuarded(iter([request, invalid]), timeout=3)
@@ -480,7 +504,9 @@ class TestAgentRuntimeService:
         ack = queue.Queue()
 
         def requests():
-            yield pb.RunRequest(run_id="tool", prompt="hi")
+            yield pb.RunRequest(
+                interactive_approval=True, run_id="tool", prompt="hi"
+            )
             yield pb.RunRequest(run_id="tool")
             for _ in tools:
                 yield pb.RunRequest(
@@ -548,7 +574,10 @@ class TestAgentRuntimeService:
 
         def requests():
             yield pb.RunRequest(
-                run_id="multi-guarded", prompt="use echo", workspace="."
+                interactive_approval=True,
+                run_id="multi-guarded",
+                prompt="use echo",
+                workspace=".",
             )
             yield pb.RunRequest(run_id="multi-guarded")
             yield pb.RunRequest(
@@ -584,7 +613,7 @@ class TestAgentRuntimeService:
         unblock = threading.Event()
 
         def requests(name):
-            yield pb.RunRequest(run_id=name)
+            yield pb.RunRequest(interactive_approval=True, run_id=name)
             unblock.wait(6)
 
         stub = pbgrpc.AgentRuntimeStub(channel)
@@ -635,7 +664,9 @@ class TestAgentRuntimeService:
         allow = threading.Event()
 
         def requests():
-            yield pb.RunRequest(run_id="guarded", prompt="hi")
+            yield pb.RunRequest(
+                interactive_approval=True, run_id="guarded", prompt="hi"
+            )
             assert allow.wait(4)
             yield pb.RunRequest(run_id="guarded")
 

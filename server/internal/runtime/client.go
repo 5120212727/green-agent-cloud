@@ -7,7 +7,9 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -41,8 +43,7 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
-// ExecuteRun reads synchronously in the run goroutine. Propagate both Recv
-// errors and storage failures, cancelling the RPC if the consumer exits.
+// ExecuteRun serializes durable event handling and replies while monitoring transport errors.
 func (c *Client) ExecuteRun(ctx context.Context, req *agentruntimev1.RunRequest, admit func() error, decide func(context.Context, string) (string, error), consume func(*agentruntimev1.RunEvent) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -75,41 +76,103 @@ func (c *Client) ExecuteRun(ctx context.Context, req *agentruntimev1.RunRequest,
 	if err = stream.Send(&agentruntimev1.RunRequest{RunId: req.RunId}); err != nil {
 		return err
 	}
-	defer stream.CloseSend()
-	for {
-		ev, err := stream.Recv()
-		if err != nil {
-			return err
-		}
-		if err := consume(ev); err != nil {
-			return err
-		}
-		if ev.EventType == "approval.required" {
-			decision, err := decide(stream.Context(), ev.EventId)
+	// Keep one reader active even during a human wait. The unbuffered
+	// handoff bounds read-ahead; only this caller persists events and sends.
+	incoming := make(chan received)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			ev, err := stream.Recv()
+			select {
+			case incoming <- received{ev, err}:
+			case <-ctx.Done():
+				return
+			}
 			if err != nil {
-				return err
+				return
+			}
+		}
+	}()
+	var waits sync.WaitGroup
+	defer func() { cancel(); <-stopped; waits.Wait() }()
+	var pending string
+	var decision <-chan outcome
+	var sentTool bool
+	handled := make(map[string]bool)
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case result := <-decision:
+			if result.err != nil {
+				return result.err
 			}
 			if err := admit(); err != nil {
 				return err
 			}
-			if err := stream.Send(&agentruntimev1.RunRequest{RunId: req.RunId, ApprovalEventId: ev.EventId, ApprovalDecision: decision}); err != nil {
+			if err := stream.Send(&agentruntimev1.RunRequest{RunId: req.RunId, ApprovalEventId: pending, ApprovalDecision: result.value}); err != nil {
 				return err
 			}
-		}
-		if ev.EventType == "tool.called" {
-			// A tool cannot run until the ledger is durable and cancellation rechecked.
-			if err := admit(); err != nil {
+			pending, decision = "", nil
+		case msg := <-incoming:
+			if msg.err != nil {
+				return msg.err
+			}
+			ev := msg.event
+			if pending != "" && !handled[ev.EventId] {
+				return fmt.Errorf("unexpected event while awaiting approval")
+			}
+			// Validate every replay, including private arguments, before suppressing replies.
+			if err := consume(ev); err != nil {
 				return err
 			}
-			if err := stream.Send(&agentruntimev1.RunRequest{RunId: req.RunId, ToolEventId: ev.EventId}); err != nil {
-				return err
+			switch ev.EventType {
+			case "approval.required", "tool.called":
+				if handled[ev.EventId] {
+					continue
+				}
+				handled[ev.EventId] = true
+				if ev.EventType == "approval.required" {
+					pending = ev.EventId
+					ch := make(chan outcome, 1)
+					decision = ch
+					waits.Add(1)
+					go func(id string) {
+						defer waits.Done()
+						value, err := decide(ctx, id)
+						ch <- outcome{value, err}
+					}(pending)
+					continue
+				}
+				if err := admit(); err != nil {
+					if !sentTool && errors.Is(err, context.Canceled) && ctx.Err() == nil {
+						return ErrCancelledBeforeTool
+					}
+					return err
+				}
+				// Even a failed Send can leave delivery ambiguous.
+				sentTool = true
+				if err := stream.Send(&agentruntimev1.RunRequest{RunId: req.RunId, ToolEventId: ev.EventId}); err != nil {
+					return err
+				}
+			case "run.completed", "run.failed", "run.cancelled", "run.timeout":
+				return nil
 			}
-		}
-		switch ev.EventType {
-		case "run.completed", "run.failed", "run.cancelled", "run.timeout":
-			return nil
 		}
 	}
+}
+
+// ErrCancelledBeforeTool means persistent cancellation fenced the first tool ACK.
+var ErrCancelledBeforeTool = errors.New("cancelled before first tool admission")
+
+type received struct {
+	event *agentruntimev1.RunEvent
+	err   error
+}
+type outcome struct {
+	value string
+	err   error
 }
 
 // CancelRun asks the Runtime to cancel an in-flight run. It returns whether

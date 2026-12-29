@@ -15,6 +15,7 @@ import (
 
 	pb "github.com/5120212727/green-agent-cloud/server/gen/agentruntime/v1"
 	"github.com/5120212727/green-agent-cloud/server/internal/model"
+	rt "github.com/5120212727/green-agent-cloud/server/internal/runtime"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
@@ -118,6 +119,9 @@ func (s *Server) startRun(ctx context.Context, run model.Run) error {
 	s.log.Error("run interrupted", "run_id", run.ID, "error", err)
 	cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if errors.Is(err, rt.ErrCancelledBeforeTool) {
+		return s.record(cleanup, run.WorkerID, interrupted(run.ID, "control.cancelled"), false)
+	}
 	failure := interrupted(run.ID, kind)
 	category := "internal"
 	transient := retry

@@ -147,6 +147,12 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
             return
         try:
             request = _receive(request_iterator, context)
+            if not request.interactive_approval:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "guarded execution requires interactive approval",
+                )
+                return
             yield from self._execute_run(request, context, request_iterator)
         finally:
             self._stream_slots.release()

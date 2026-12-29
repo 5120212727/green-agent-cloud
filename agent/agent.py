@@ -459,7 +459,11 @@ def _emit_structured(ledger: object, kind: str, data: dict[str, Any]) -> None:
                 "call_id": data.get("call_id"),
                 "name": data.get("name"),
                 "status": status,
-                "preview": data.get("preview"),
+                # Only the model receives the raw result of a gated tool.
+                # Workflow evidence is derived from this public preview.
+                "preview": "Tool result withheld"
+                if data.get("human_decision")
+                else data.get("preview"),
             },
             step_id=data.get("step_id"),
         )

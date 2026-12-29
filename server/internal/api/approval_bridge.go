@@ -48,10 +48,14 @@ func persistApproval(tx *gorm.DB, run model.Run, a *model.ApprovalRequest) error
 		return err
 	}
 	var same bool
-	if err := tx.Raw(`SELECT EXISTS(SELECT FROM approval_requests WHERE id=? AND run_id=? AND arguments=CAST(? AS jsonb))`, a.ID, run.ID, string(a.Arguments)).Scan(&same).Error; err != nil {
-		return err
+	existing := tx.Raw(`SELECT arguments=CAST(? AS jsonb) FROM approval_requests WHERE id=? AND run_id=?`, string(a.Arguments), a.ID, run.ID).Scan(&same)
+	if existing.Error != nil {
+		return existing.Error
 	}
-	if same {
+	if existing.RowsAffected != 0 {
+		if !same {
+			return errors.New("conflicting approval arguments")
+		}
 		return nil
 	}
 	if task.CancelRequested || run.CancelRequested || terminal(task.Status) || run.Status != model.StatusRunning {

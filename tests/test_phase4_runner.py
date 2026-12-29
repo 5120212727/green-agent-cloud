@@ -97,6 +97,8 @@ def test_multi_agent_runner_streams_plan_steps_review_and_terminal() -> None:
 
 
 def test_multi_agent_tool_events_remain_authorization_gated() -> None:
+    import base64
+
     plan = json.dumps(
         {
             "goal": "use the tool",
@@ -106,7 +108,10 @@ def test_multi_agent_tool_events_remain_authorization_gated() -> None:
     call = {
         "id": "call-1",
         "type": "function",
-        "function": {"name": "echo", "arguments": '{"text":"hello"}'},
+        "function": {
+            "name": "echo",
+            "arguments": '{"text":"private-path.txt"}',
+        },
     }
     provider = JsonQueueProvider(
         plan,
@@ -127,7 +132,7 @@ def test_multi_agent_tool_events_remain_authorization_gated() -> None:
         ),
     )
     approvals: list[str] = []
-    echo = make_tool("echo", lambda args: f"echo:{args['text']}")
+    echo = make_tool("echo", lambda args: f"echo:{args['text']}", True)
     events = list(
         execute(
             run_id="phase4-tool",
@@ -140,6 +145,7 @@ def test_multi_agent_tool_events_remain_authorization_gated() -> None:
             registry={"echo": echo},
             multi_agent=True,
             authorize=approvals.append,
+            decide=lambda _: True,
         )
     )
     called = [event for event in events if event.event_type == "tool.called"]
@@ -147,6 +153,14 @@ def test_multi_agent_tool_events_remain_authorization_gated() -> None:
         event for event in events if event.event_type == "tool.completed"
     ]
     assert len(called) == len(completed) == len(approvals) == 1
+    assert "echo:private-path.txt" in provider.prompts
+    for event in events:
+        assert b"private-path.txt" not in event.payload
+        assert base64.b64encode(b"private-path.txt") not in event.payload
+        if event.approval_arguments:
+            assert (
+                base64.b64encode(event.approval_arguments) not in event.payload
+            )
     assert approvals == [called[0].event_id]
     assert events[-1].event_type == "run.completed"
 

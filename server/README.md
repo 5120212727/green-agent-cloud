@@ -88,7 +88,7 @@ go test ./internal/db ./internal/api -run 'Test(MigrateFromLegacySchema|PhaseTwo
 
 ## Phase5-05：Runtime 人工审批
 
-先部署支持 `approval-bridge=v1` 的 Python Runtime，再启动新 Worker。旧 Runtime 缺少能力时，新 Worker 会在执行确认前中止。新 Worker 在 `ExecuteGuarded` 首帧开启 `interactive_approval`；本地 CLI 和未开启该选项的调用沿用原权限策略。
+先停止旧 Worker，部署支持 `approval-bridge=v1` 的 Python Runtime，再启动新 Worker。旧 Runtime 缺少能力时，新 Worker 会在执行确认前中止。新 Worker 在 `ExecuteGuarded` 首帧开启 `interactive_approval`；缺少该选项的 ExecuteGuarded 调用在模型初始化前被拒绝。本地 CLI 沿用原权限策略。
 
 单 Agent 和多 Agent 的 Executor 遇到 `needs_approval(args)` 为真的工具时都会暂停，包括可自动信任的写入。Run 和 Task 保持 `running`，以 `pending` 审批记录表示等待。通过事件查询或 SSE 获取 `approval.required` 的 `approval_id`、工具名、调用 ID 和风险级别；Step 关联在事件外层。原始参数通过独立的 gRPC 字段写入 `approval_requests.arguments`，不复制到审批事件或受审批的 `tool.called`。
 

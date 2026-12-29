@@ -8,9 +8,7 @@ transport. It turns one ``RunRequest`` into:
 - a configured :class:`~agent.llm.Provider`,
 - a tool :class:`~agent.tools.Environment` + registry scoped to the run's
   workspace,
-- a :class:`~agent.permissions.Permissions` policy (remote runs are
-  non-interactive, so anything the policy cannot resolve locally is denied
-  rather than prompting),
+- a :class:`~agent.permissions.Permissions` policy with human decisions,
 - and an :class:`~runtime.agent_core.sink.EventSink` that funnels the run's
   structured :class:`~runtime.agent_core.domain.AgentEvent` records into
   protobuf ``RunEvent`` messages.
@@ -44,12 +42,6 @@ from runtime.server.gen.agentruntime.v1 import agent_runtime_pb2 as pb
 
 log = logging.getLogger("runtime.server.runner")
 
-# A remote run is non-interactive: there is no console to answer an approval
-# prompt. The policy below denies anything that would otherwise ask, which
-# keeps dangerous/uncertain side effects from running unattended while still
-# letting the model use the safe, recoverable tools inside a git workspace.
-
-
 EVENT_BUFFER_SIZE = 64
 
 
@@ -71,8 +63,15 @@ class _SinkAdapter(EventSink):
         self.disconnected = disconnected
         self.reserved_result: AgentEvent | None = None
         self.tool_gate: threading.Event | None = None
+        self.decision: bool | None = None
         self.last_sequence = 0
         self.last_event: AgentEvent | None = None
+
+    def take_decision(self) -> bool:
+        decision, self.decision = self.decision, None
+        if decision is None or self.stopped():
+            raise _StreamStopped
+        return decision
 
     def emit(self, event: AgentEvent) -> None:
         while not self.slots.acquire(timeout=0.05):
@@ -89,10 +88,10 @@ class _SinkAdapter(EventSink):
         self.events.put_nowait(event)
         self.last_sequence = event.sequence
         self.last_event = event
-        if (
-            self.tool_gate is not None
-            and event.event_type == EventType.TOOL_CALLED
-        ):
+        if self.tool_gate is not None and event.event_type in {
+            EventType.TOOL_CALLED,
+            EventType.APPROVAL_REQUIRED,
+        }:
             while not self.tool_gate.wait(0.05):
                 if self.stopped():
                     raise _StreamStopped
@@ -147,7 +146,15 @@ def _event_to_proto(event: AgentEvent) -> pb.RunEvent:
                 execution_step_id=event.step_id,
                 attempt=event.payload["attempt"],
             )
+    arguments = b""
+    if event.event_type == EventType.APPROVAL_REQUIRED:
+        payload = dict(payload)
+        arguments = json.dumps(
+            payload.pop("arguments"), ensure_ascii=False
+        ).encode()
+        payload["approval_id"] = event.id
     return pb.RunEvent(
+        approval_arguments=arguments,
         event_id=event.id,
         run_id=event.run_id,
         sequence=event.sequence,
@@ -180,6 +187,7 @@ def execute(
     disconnected: Callable[[], bool] | None = None,
     worker_started: threading.Event | None = None,
     authorize: Callable[[str], None] | None = None,
+    decide: Callable[[str], bool] | None = None,
     on_finished: Callable[[], None] | None = None,
     multi_agent: bool = False,
 ) -> Iterator[pb.RunEvent]:
@@ -209,6 +217,9 @@ def execute(
         return detached() or (stop is not None and stop())
 
     sink = _SinkAdapter(stopped, detached)
+    if decide is not None and authorize is None:
+        raise ValueError("approval requires guarded tool admission")
+    approval_result = sink.take_decision if decide is not None else None
     if authorize is not None:
         sink.tool_gate = threading.Event()
     # A synthetic terminal event does not consume a normal queue slot.
@@ -227,6 +238,7 @@ def execute(
                     sink,
                     stopped,
                     max_steps or 30,
+                    approval_result,
                 )
             else:
                 run_agent(
@@ -234,6 +246,7 @@ def execute(
                     provider=provider,
                     registry=registry,
                     permissions=permissions,
+                    approval_result=approval_result,
                     max_steps=max_steps or 30,
                     run_id=run_id,
                     sink=sink,
@@ -300,6 +313,13 @@ def execute(
             if item is not tail and item is not sink.reserved_result:
                 sink.slots.release()
             yield _event_to_proto(item)
+            if (
+                decide is not None
+                and item.event_type == EventType.APPROVAL_REQUIRED
+            ):
+                sink.decision = decide(item.id)
+                assert sink.tool_gate is not None
+                sink.tool_gate.set()
             if (
                 authorize is not None
                 and item.event_type == EventType.TOOL_CALLED
@@ -414,6 +434,7 @@ def _run_multi_agent(
     sink: _SinkAdapter,
     stopped: Callable[[], bool],
     max_steps: int,
+    approval_result: Callable[[], bool] | None,
 ) -> None:
     """Run Planner, dependency-ordered Executor steps, and Reviewer."""
     ledger = EventLedger(run_id, sinks=[sink])
@@ -487,6 +508,7 @@ def _run_multi_agent(
                 provider=provider,
                 registry=registry,
                 permissions=permissions,
+                approval_result=approval_result,
                 max_steps=remaining,
                 run_id=run_id,
                 sink=workflow_sink,

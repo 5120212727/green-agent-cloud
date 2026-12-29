@@ -38,6 +38,8 @@ def _receive(
     requests: Iterator[pb.RunRequest],
     context: grpc.ServicerContext,
     cancelled: threading.Event | None = None,
+    *,
+    human: bool = False,
 ) -> pb.RunRequest:
     """Abort the RPC to unblock its synchronous iterator on timeout."""
     ready = threading.Event()
@@ -52,7 +54,7 @@ def _receive(
         finally:
             ready.set()
 
-    deadline = time.monotonic() + HANDSHAKE_TIMEOUT
+    deadline = time.monotonic() + (1800 if human else HANDSHAKE_TIMEOUT)
     threading.Thread(target=read, daemon=True, name="guarded-recv").start()
     while not ready.wait(0.05):
         if not context.is_active() or (cancelled and cancelled.is_set()):
@@ -174,10 +176,18 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
         try:
             if confirmations is not None:
                 context.send_initial_metadata(
-                    (("registered", run_id), ("tool-ack", "v1"))
+                    (
+                        ("registered", run_id),
+                        ("tool-ack", "v1"),
+                        ("approval-bridge", "v1"),
+                    )
                 )
                 confirmation = _receive(confirmations, context, cancel_event)
-                if confirmation.tool_event_id:
+                if (
+                    confirmation.tool_event_id
+                    or confirmation.approval_event_id
+                    or confirmation.approval_decision
+                ):
                     context.abort(
                         grpc.StatusCode.INVALID_ARGUMENT,
                         "unexpected tool confirmation during startup",
@@ -199,13 +209,33 @@ class AgentRuntimeService(pbgrpc.AgentRuntimeServicer):
             def authorize(event_id: str) -> None:
                 assert confirmations is not None
                 ack = _receive(confirmations, context, cancel_event)
-                if ack.run_id != run_id or ack.tool_event_id != event_id:
+                if ack != pb.RunRequest(run_id=run_id, tool_event_id=event_id):
                     context.abort(
                         grpc.StatusCode.INVALID_ARGUMENT,
                         "wrong tool confirmation",
                     )
 
+            def decide(event_id: str) -> bool:
+                assert confirmations is not None
+                ack = _receive(confirmations, context, cancel_event, human=True)
+                if ack.approval_decision not in {
+                    "approved",
+                    "rejected",
+                } or ack != pb.RunRequest(
+                    run_id=run_id,
+                    approval_event_id=event_id,
+                    approval_decision=ack.approval_decision,
+                ):
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "wrong approval decision",
+                    )
+                return ack.approval_decision == "approved"
+
             events: Iterator[pb.RunEvent] = execute(
+                decide=decide
+                if confirmations is not None and request.interactive_approval
+                else None,
                 authorize=authorize if confirmations is not None else None,
                 run_id=run_id,
                 task_id=request.task_id,

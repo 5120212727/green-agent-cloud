@@ -20,7 +20,7 @@ import (
 
 type fakeRuntime struct{}
 
-func (fakeRuntime) ExecuteRun(_ context.Context, req *pb.RunRequest, admit func() error, emit func(*pb.RunEvent) error) error {
+func (fakeRuntime) ExecuteRun(_ context.Context, req *pb.RunRequest, admit func() error, _ func(context.Context, string) (string, error), emit func(*pb.RunEvent) error) error {
 	if err := admit(); err != nil {
 		return err
 	}

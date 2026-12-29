@@ -348,6 +348,93 @@ class TestAgentRuntimeService:
         finally:
             server.stop(grace=0.1)
 
+    @pytest.mark.parametrize(
+        "mode", ["approved", "rejected", "wrong", "cancel", "disconnected"]
+    )
+    def test_human_approval(self, channel, service, monkeypatch, mode):
+        import queue
+
+        from runtime.server import runner
+
+        calls = []
+        tool = make_tool("write", lambda args: calls.append(args) or "ok", True)
+        monkeypatch.setattr(runner, "build_registry", lambda _: {"write": tool})
+        call = tool_call("c1", "write", {"content": "private-marker"})
+        provider = FakeProvider(
+            [reply(FakeMessage(None, [call])), reply(FakeMessage("done"))]
+        )
+        monkeypatch.setattr(service, "_get_provider", lambda _: provider)
+        responses = queue.Queue()
+        responses.put(
+            pb.RunRequest(
+                run_id="human", prompt="edit", interactive_approval=True
+            )
+        )
+        responses.put(pb.RunRequest(run_id="human"))
+        stub = pbgrpc.AgentRuntimeStub(channel)
+        stream = stub.ExecuteGuarded(
+            iter(lambda: responses.get(timeout=5), None), timeout=5
+        )
+        try:
+            required = next(
+                e for e in stream if e.event_type == "approval.required"
+            )
+            assert not calls
+            assert (
+                json.loads(required.payload)["approval_id"] == required.event_id
+            )
+            assert b"private-marker" not in required.payload
+            assert json.loads(required.approval_arguments) == {
+                "content": "private-marker"
+            }
+            if mode == "cancel":
+                assert stub.CancelRun(
+                    pb.CancelRunRequest(run_id="human")
+                ).accepted
+                assert stream.code() == grpc.StatusCode.CANCELLED
+            elif mode == "disconnected":
+                responses.put(None)
+                assert stream.code() == grpc.StatusCode.CANCELLED
+            else:
+                responses.put(
+                    pb.RunRequest(
+                        run_id="human",
+                        approval_event_id="wrong"
+                        if mode == "wrong"
+                        else required.event_id,
+                        approval_decision="approved"
+                        if mode == "wrong"
+                        else mode,
+                    )
+                )
+                if mode == "wrong":
+                    assert stream.code() == grpc.StatusCode.INVALID_ARGUMENT
+                else:
+                    if mode == "approved":
+                        event = next(stream)
+                        assert event.event_type == "tool.called" and not calls
+                        assert b"private-marker" not in event.payload
+                        responses.put(
+                            pb.RunRequest(
+                                run_id="human", tool_event_id=event.event_id
+                            )
+                        )
+                    rest = list(stream)
+                    assert rest[0].event_type == "tool.completed"
+                    assert json.loads(rest[0].payload)["status"] == (
+                        "ok" if mode == "approved" else "denied"
+                    )
+                    assert rest[-1].event_type == "run.completed"
+                    assert not any(
+                        e.event_type.startswith("approval.") for e in rest
+                    )
+            assert calls == (
+                [{"content": "private-marker"}] if mode == "approved" else []
+            )
+        finally:
+            responses.put(None)
+            stream.cancel()
+
     def test_tool_ack_cannot_start_run(self, channel, service, monkeypatch):
         providers = []
 

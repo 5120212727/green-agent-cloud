@@ -69,6 +69,12 @@ message RunRequest {
 
   // ExecuteGuarded only: permission to execute this persisted tool.called.
   string tool_event_id = 7;
+
+  // Guarded startup negotiates interactive approval. Subsequent decisions
+  // reference exactly one approval.required event, never a tool admission.
+  bool interactive_approval = 8;
+  string approval_event_id = 9;
+  string approval_decision = 10; // approved or rejected
 }
 
 // RunEvent is one append-only record from a run's ledger. Field names and
@@ -96,6 +102,9 @@ message RunEvent {
 
   // UTC ISO-8601 creation timestamp.
   string created_at = 7;
+
+  // Private JSON object for approval.required; never part of the public ledger.
+  bytes approval_arguments = 8;
 }
 
 // CancelRunRequest identifies the run to cancel.

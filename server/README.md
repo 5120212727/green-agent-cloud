@@ -85,3 +85,14 @@ $env:TEST_DATABASE_URL = "postgres://postgres:password@127.0.0.1:5432/green_test
 $env:TEST_RABBITMQ_URL = "amqp://guest:guest@localhost:5672/"
 go test ./internal/db ./internal/api -run 'Test(MigrateFromLegacySchema|PhaseTwoFlow|PhaseThree)' -v -count=1
 ```
+
+## Phase5-05：Runtime 人工审批
+
+先部署支持 `approval-bridge=v1` 的 Python Runtime，再启动新 Worker。旧 Runtime 缺少能力时，新 Worker 会在执行确认前中止。新 Worker 在 `ExecuteGuarded` 首帧开启 `interactive_approval`；本地 CLI 和未开启该选项的调用沿用原权限策略。
+
+单 Agent 和多 Agent 的 Executor 遇到 `needs_approval(args)` 为真的工具时都会暂停，包括可自动信任的写入。Run 和 Task 保持 `running`，以 `pending` 审批记录表示等待。通过事件查询或 SSE 获取 `approval.required` 的 `approval_id`、工具名、调用 ID 和风险级别；Step 关联在事件外层。原始参数通过独立的 gRPC 字段写入 `approval_requests.arguments`，不复制到审批事件或受审批的 `tool.called`。
+
+- `POST /api/v1/approvals/{approval_id}/approve`：批准当前调用，Runtime 仍须等待 Worker 持久化 `tool.called` 并确认后才执行。
+- `POST /api/v1/approvals/{approval_id}/reject`：跳过该工具，向模型返回 `denied` 结果，允许模型继续。人工决策只由 Go 记录一次。
+
+等待期间 Worker 每 200 毫秒查询一次审批，继续续租，计入原有 30 分钟 Run 总时限。取消或失去租约不会授权工具。断流后原执行无法原地恢复，终态和过期租约由现有清理机制关闭未决审批。每个 Run 的工具调用 ID 必须唯一。

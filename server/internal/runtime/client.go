@@ -43,7 +43,7 @@ func (c *Client) Close() error {
 
 // ExecuteRun reads synchronously in the run goroutine. Propagate both Recv
 // errors and storage failures, cancelling the RPC if the consumer exits.
-func (c *Client) ExecuteRun(ctx context.Context, req *agentruntimev1.RunRequest, admit func() error, consume func(*agentruntimev1.RunEvent) error) error {
+func (c *Client) ExecuteRun(ctx context.Context, req *agentruntimev1.RunRequest, admit func() error, decide func(context.Context, string) (string, error), consume func(*agentruntimev1.RunEvent) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream, err := c.client.ExecuteGuarded(ctx)
@@ -66,6 +66,9 @@ func (c *Client) ExecuteRun(ctx context.Context, req *agentruntimev1.RunRequest,
 	if ack := headers.Get("tool-ack"); len(ack) != 1 || ack[0] != "v1" {
 		return fmt.Errorf("runtime lacks tool admission support")
 	}
+	if bridge := headers.Get("approval-bridge"); len(bridge) != 1 || bridge[0] != "v1" {
+		return fmt.Errorf("runtime lacks approval bridge support")
+	}
 	if err = admit(); err != nil {
 		return err
 	}
@@ -80,6 +83,18 @@ func (c *Client) ExecuteRun(ctx context.Context, req *agentruntimev1.RunRequest,
 		}
 		if err := consume(ev); err != nil {
 			return err
+		}
+		if ev.EventType == "approval.required" {
+			decision, err := decide(stream.Context(), ev.EventId)
+			if err != nil {
+				return err
+			}
+			if err := admit(); err != nil {
+				return err
+			}
+			if err := stream.Send(&agentruntimev1.RunRequest{RunId: req.RunId, ApprovalEventId: ev.EventId, ApprovalDecision: decision}); err != nil {
+				return err
+			}
 		}
 		if ev.EventType == "tool.called" {
 			// A tool cannot run until the ledger is durable and cancellation rechecked.

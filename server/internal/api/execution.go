@@ -74,13 +74,19 @@ func (s *Server) startRun(ctx context.Context, run model.Run) error {
 			}
 			return nil
 		}
-		req := &pb.RunRequest{RunId: run.ID.String(), TaskId: run.TaskID.String(), Workspace: run.Workspace, Prompt: run.Prompt, Model: run.Model, MaxSteps: int32(run.MaxSteps)}
-		err = s.rt.ExecuteRun(ctx, req, admit, func(ev *pb.RunEvent) error {
+		decide := func(waitCtx context.Context, id string) (string, error) { return s.waitApproval(waitCtx, run, id) }
+		req := &pb.RunRequest{InteractiveApproval: true, RunId: run.ID.String(), TaskId: run.TaskID.String(), Workspace: run.Workspace, Prompt: run.Prompt, Model: run.Model, MaxSteps: int32(run.MaxSteps)}
+		err = s.rt.ExecuteRun(ctx, req, admit, decide, func(ev *pb.RunEvent) error {
 			rec, err := decodeEvent(run.ID, ev)
 			if err != nil {
 				return err
 			}
-			if err := s.record(ctx, run.WorkerID, rec, retryEvent(rec)); err != nil {
+			if rec.EventType == "approval.required" {
+				err = s.recordApproval(ctx, run.WorkerID, rec, ev.ApprovalArguments)
+			} else {
+				err = s.record(ctx, run.WorkerID, rec, retryEvent(rec))
+			}
+			if err != nil {
 				source, code = "postgres", "EVENT_PERSIST_FAILED"
 				return err
 			}
@@ -253,7 +259,7 @@ func databaseFailure(err error) (string, bool) {
 }
 
 func (s *Server) record(ctx context.Context, worker string, rec model.RunEvent, retry bool) error {
-	return s.retryDatabase(ctx, rec.RunID, func() error { return s.recordOnce(ctx, worker, rec, retry) })
+	return s.retryDatabase(ctx, rec.RunID, func() error { return s.recordOnce(ctx, worker, rec, retry, nil) })
 }
 
 func (s *Server) retryDatabase(ctx context.Context, id uuid.UUID, operation func() error) error {
@@ -276,7 +282,7 @@ func (s *Server) retryDatabase(ctx context.Context, id uuid.UUID, operation func
 	}
 }
 
-func (s *Server) recordOnce(ctx context.Context, worker string, rec model.RunEvent, retry bool) error {
+func (s *Server) recordOnce(ctx context.Context, worker string, rec model.RunEvent, retry bool, approval *model.ApprovalRequest) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var run model.Run
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&run, "id = ?", rec.RunID).Error; err != nil {
@@ -294,7 +300,13 @@ func (s *Server) recordOnce(ctx context.Context, worker string, rec model.RunEve
 				return errLeaseLost
 			}
 		}
-		return commitEvent(tx, run, rec, retry)
+		if err := commitEvent(tx, run, rec, retry); err != nil {
+			return err
+		}
+		if approval != nil {
+			return persistApproval(tx, run, approval)
+		}
+		return nil
 	})
 }
 

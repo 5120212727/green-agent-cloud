@@ -68,7 +68,7 @@ type toolRuntime struct {
 	afterTool func()
 }
 
-func (r *toolRuntime) ExecuteRun(ctx context.Context, req *pb.RunRequest, admit func() error, emit func(*pb.RunEvent) error) error {
+func (r *toolRuntime) ExecuteRun(ctx context.Context, req *pb.RunRequest, admit func() error, _ func(context.Context, string) (string, error), emit func(*pb.RunEvent) error) error {
 	if err := admit(); err != nil {
 		return err
 	}

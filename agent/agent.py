@@ -163,6 +163,7 @@ class ToolContext:
     permissions: Approver
     emit: Callable[[str, dict[str, Any]], None]
     stop: Callable[[], bool] | None = None
+    approval_result: Callable[[], bool] | None = None
 
 
 def run_tool_call(call: object, context: ToolContext) -> Message:
@@ -173,15 +174,31 @@ def run_tool_call(call: object, context: ToolContext) -> Message:
     tool = context.registry.get(name) if isinstance(name, str) else None
     args = parse_tool_args(args_text)
 
-    context.emit(
-        "tool",
-        {
-            "name": name,
-            "args": args,
-            "args_text": args_text,
-            "call_id": call_id,
-        },
+    interactive = context.approval_result
+    gated = (
+        interactive is not None
+        and tool is not None
+        and args is not None
+        and tool.needs_approval(args)
     )
+    allowed = True
+    if gated:
+        assert interactive is not None
+        context.emit(
+            "approval",
+            {
+                "tool_name": name,
+                "tool_call_id": call_id,
+                "arguments": args,
+                "risk_level": "high",
+            },
+        )
+        allowed = interactive()
+    if allowed:
+        data = {"name": name, "call_id": call_id}
+        if not gated:
+            data.update(args=args, args_text=args_text)
+        context.emit("tool", data)
 
     result: object
     try:
@@ -189,7 +206,7 @@ def run_tool_call(call: object, context: ToolContext) -> Message:
             raise ValueError(f"Unknown tool requested: {name}")
         if args is None:
             raise ValueError("Invalid tool arguments.")
-        if context.permissions.approve(tool, args):
+        if allowed and (gated or context.permissions.approve(tool, args)):
             if context.stop and context.stop():
                 result = "DENIED: Run cancelled."
             else:
@@ -206,6 +223,7 @@ def run_tool_call(call: object, context: ToolContext) -> Message:
             "name": name,
             "args": args,
             "status": result_status(rendered),
+            **({"human_decision": True} if gated else {}),
             "preview": rendered[:LOG_RESULT_CHARS],
             "call_id": call_id,
         },
@@ -252,6 +270,7 @@ def run_agent(
     stop: Callable[[], bool] | None = None,
     run_id: str | None = None,
     sink: EventSink | None = None,
+    approval_result: Callable[[], bool] | None = None,
 ) -> AgentResult:
     """Run the tool loop until the model answers without tool calls.
 
@@ -301,7 +320,7 @@ def run_agent(
             ledger.emit(EventType.RUN_CANCELLED)
         raise AgentError("Stopped by user.", messages)
 
-    context = ToolContext(registry, permissions, emit, stop)
+    context = ToolContext(registry, permissions, emit, stop, approval_result)
     tools = definitions(registry)
 
     if ledger is not None:
@@ -417,6 +436,10 @@ def _emit_structured(ledger: object, kind: str, data: dict[str, Any]) -> None:
         # A plain assistant reply is not a plan; the real Planner Agent will
         # emit ``plan.created`` itself in a later phase.
         ledger_emit(EventType.ASSISTANT_MESSAGE, {"text": data.get("text")})
+    elif kind == "approval":
+        ledger_emit(
+            EventType.APPROVAL_REQUIRED, data, step_id=data.get("step_id")
+        )
     elif kind == "tool":
         ledger_emit(
             EventType.TOOL_CALLED,
@@ -440,7 +463,7 @@ def _emit_structured(ledger: object, kind: str, data: dict[str, Any]) -> None:
             },
             step_id=data.get("step_id"),
         )
-        if status == ToolStatus.DENIED.value:
+        if status == ToolStatus.DENIED.value and not data.get("human_decision"):
             ledger_emit(
                 EventType.APPROVAL_REJECTED,
                 {"call_id": data.get("call_id"), "name": data.get("name")},

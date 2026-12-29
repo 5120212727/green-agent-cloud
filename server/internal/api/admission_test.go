@@ -35,7 +35,7 @@ func (r *delayedRuntime) ExecuteGuarded(stream grpc.BidiStreamingServer[pb.RunRe
 	case <-stream.Context().Done():
 		return stream.Context().Err()
 	}
-	if err := stream.SendHeader(metadata.Pairs("registered", req.RunId, "tool-ack", "v1")); err != nil {
+	if err := stream.SendHeader(metadata.Pairs("registered", req.RunId, "tool-ack", "v1", "approval-bridge", "v1")); err != nil {
 		return err
 	}
 	_, err = stream.Recv()
@@ -98,7 +98,7 @@ func (r *unavailableCancel) CancelRun(ctx context.Context, id, reason string) (b
 	close(r.cancelled)
 	return true, nil
 }
-func (r *unavailableCancel) ExecuteRun(ctx context.Context, req *pb.RunRequest, admit func() error, emit func(*pb.RunEvent) error) error {
+func (r *unavailableCancel) ExecuteRun(ctx context.Context, req *pb.RunRequest, admit func() error, _ func(context.Context, string) (string, error), emit func(*pb.RunEvent) error) error {
 	if err := admit(); err != nil {
 		return err
 	}

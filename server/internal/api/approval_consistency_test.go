@@ -22,20 +22,26 @@ type approvalFixture struct {
 	path   string
 }
 
-func pendingDecision(t *testing.T) approvalFixture {
+func newApprovalFixture(t *testing.T) approvalFixture {
 	t.Helper()
 	s, run := newJob(t)
 	var task model.Task
 	check(t, s.db.First(&task, "id=?", run.TaskID).Error)
 	token := uuid.NewString()
 	check(t, s.db.Create(&model.Session{TokenHash: digest(token), UserID: task.CreatorID, ExpiresAt: time.Now().Add(time.Hour)}).Error)
-	a, err := model.NewApprovalRequest(run.ID, nil, "call", "write", []byte(`{"marker":"sample-only"}`), model.ApprovalRiskHigh, time.Now().UTC())
-	check(t, err)
-	check(t, s.db.Create(&a).Error)
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	s.Register(router)
-	return approvalFixture{s, run, task, router, token, "/api/v1/approvals/" + a.ID.String() + "/"}
+	return approvalFixture{Server: s, run: run, task: task, router: router, token: token}
+}
+func pendingDecision(t *testing.T) approvalFixture {
+	t.Helper()
+	f := newApprovalFixture(t)
+	a, err := model.NewApprovalRequest(f.run.ID, nil, "call", "write", []byte(`{"marker":"sample-only"}`), model.ApprovalRiskHigh, time.Now().UTC())
+	check(t, err)
+	check(t, f.db.Create(&a).Error)
+	f.path = "/api/v1/approvals/" + a.ID.String() + "/"
+	return f
 }
 func (f approvalFixture) decide(action, body string) response {
 	return request(f.router, "POST", f.path+action, f.token, body)
@@ -57,7 +63,7 @@ type interleavedRuntime struct {
 	decide func() response
 }
 
-func (r interleavedRuntime) ExecuteRun(_ context.Context, req *pb.RunRequest, admit func() error, emit func(*pb.RunEvent) error) error {
+func (r interleavedRuntime) ExecuteRun(_ context.Context, req *pb.RunRequest, admit func() error, _ func(context.Context, string) (string, error), emit func(*pb.RunEvent) error) error {
 	if err := admit(); err != nil {
 		return err
 	}

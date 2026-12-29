@@ -25,6 +25,7 @@ import json
 import logging
 import queue
 import threading
+import uuid
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -36,7 +37,7 @@ from agent.workspace import Workspace
 from runtime.agent_core.domain import AgentEvent, EventType
 from runtime.agent_core.ledger import EventLedger
 from runtime.agent_core.sink import EventSink
-from runtime.executor import StepResult, execute_workflow
+from runtime.executor import StepBudgetExceeded, StepResult, execute_workflow
 from runtime.planner import Plan, PlanStep, parse_plan
 from runtime.reviewer import Review, ReviewStatus, parse_review
 from runtime.server.gen.agentruntime.v1 import agent_runtime_pb2 as pb
@@ -108,15 +109,27 @@ def _event_to_proto(event: AgentEvent) -> pb.RunEvent:
     """
     payload = event.payload
     if event.event_type in {EventType.RUN_FAILED, EventType.STEP_FAILED}:
-        model_failure = payload.get("error_code") == "MODEL_REQUEST_FAILED"
+        code = payload.get("error_code")
+        model_failure = code == "MODEL_REQUEST_FAILED"
+        known = code in {
+            "REVIEW_FAILED",
+            "REVIEW_REVISION_EXHAUSTED",
+            "STEP_BUDGET_EXHAUSTED",
+        }
         payload = {
             "error": "Model request failed"
             if model_failure
-            else "Runtime execution failed",
-            "error_code": "MODEL_REQUEST_FAILED"
-            if model_failure
+            else (
+                payload.get("error", "Runtime execution failed")
+                if known
+                else "Runtime execution failed"
+            ),
+            "error_code": code
+            if (model_failure or known)
             else "RUNTIME_FAILED",
-            "error_type": "model_error" if model_failure else "runtime_error",
+            "error_type": "model_error"
+            if model_failure
+            else ("review_error" if known else "runtime_error"),
             "source": "runtime",
             "retryable": payload.get("retryable") is True,
         }
@@ -301,15 +314,22 @@ class _WorkflowSink(EventSink):
     def __init__(self, ledger: EventLedger, step_id: str) -> None:
         self.ledger = ledger
         self.step_id = step_id
+        self.tool_evidence: list[dict[str, Any]] = []
 
     def emit(self, event: AgentEvent) -> None:
         if event.event_type in self._terminal:
             return
-        self.ledger.emit(
-            event.event_type,
-            event.payload,
-            step_id=self.step_id,
-        )
+        payload = dict(event.payload)
+        payload.setdefault("plan_step_id", self.step_id)
+        if event.event_type == EventType.TOOL_COMPLETED:
+            self.tool_evidence.append(
+                {
+                    "name": payload.get("name"),
+                    "status": payload.get("status"),
+                    "result_preview": payload.get("preview"),
+                }
+            )
+        self.ledger.emit(event.event_type, payload, step_id=self.step_id)
 
 
 def _response_text(
@@ -372,26 +392,37 @@ def _run_multi_agent(
 
     def execute_step(
         step: PlanStep, inputs: dict[str, Any], attempt: int
-    ) -> str:
+    ) -> dict[str, Any]:
         if stopped():
             raise _StreamStopped
+        execution_step_id = str(uuid.uuid4())
+        workflow_sink = _WorkflowSink(ledger, execution_step_id)
         ledger.emit(
             EventType.STEP_STARTED,
             {
+                "plan_step_id": step.id,
+                "execution_step_id": execution_step_id,
                 "title": step.title,
                 "type": step.type.value,
                 "depends_on": list(step.depends_on),
                 "attempt": attempt,
                 "inputs": inputs,
             },
-            step_id=step.id,
+            step_id=execution_step_id,
         )
+        review_json = json.dumps(
+            inputs.get("__review", {}), ensure_ascii=False, default=str
+        )
+        dependency_json = json.dumps(inputs, ensure_ascii=False, default=str)
         task = (
-            f"Overall task: {prompt}\nPlan goal: {plan.goal}\n"
+            f"Overall task: {prompt}\n"
+            f"Plan goal: {plan.goal}\n"
             f"Execute step {step.id}: {step.title}\n"
             f"Step type: {step.type.value}\n"
+            "Review feedback and prior result context: "
+            f"{review_json}\n"
             "Completed dependency outputs (JSON): "
-            f"{json.dumps(inputs, ensure_ascii=False, default=str)}\n"
+            f"{dependency_json}\n"
             "Do only the work for this step. Report concrete results."
         )
         try:
@@ -402,7 +433,7 @@ def _run_multi_agent(
                 permissions=permissions,
                 max_steps=max_steps,
                 run_id=run_id,
-                sink=_WorkflowSink(ledger, step.id),
+                sink=workflow_sink,
                 stop=stopped,
             )
         except BaseException:
@@ -416,11 +447,25 @@ def _run_multi_agent(
             raise
         ledger.emit(
             EventType.STEP_COMPLETED,
-            {"title": step.title, "attempt": attempt, "output": result.text},
-            step_id=step.id,
+            {
+                "plan_step_id": step.id,
+                "execution_step_id": execution_step_id,
+                "title": step.title,
+                "attempt": attempt,
+                "output": result.text,
+                "tool_evidence": workflow_sink.tool_evidence,
+            },
+            step_id=execution_step_id,
         )
-        ledger.checkpoint(step.id, {"attempt": attempt})
-        return result.text
+        ledger.checkpoint(
+            execution_step_id, {"plan_step_id": step.id, "attempt": attempt}
+        )
+        return {
+            "text": result.text,
+            "tool_evidence": workflow_sink.tool_evidence,
+            "execution_step_id": execution_step_id,
+            "attempt": attempt,
+        }
 
     def review(
         plan: Plan, results: tuple[StepResult, ...], round_number: int
@@ -430,6 +475,9 @@ def _run_multi_agent(
                 "id": result.step.id,
                 "title": result.step.title,
                 "output": result.output,
+                "tool_evidence": result.output.get("tool_evidence", [])
+                if isinstance(result.output, dict)
+                else [],
             }
             for result in results
         ]
@@ -453,7 +501,20 @@ def _run_multi_agent(
         )
         return decision
 
-    outcome = execute_workflow(plan, execute_step, review)
+    try:
+        outcome = execute_workflow(
+            plan, execute_step, review, max_total_steps=max_steps
+        )
+    except StepBudgetExceeded:
+        ledger.emit(
+            EventType.RUN_FAILED,
+            {
+                "error": "Run step budget exhausted",
+                "error_code": "STEP_BUDGET_EXHAUSTED",
+                "retryable": False,
+            },
+        )
+        return
     final_payload = {
         "text": outcome.review.summary,
         "review": outcome.review.to_dict(),
@@ -468,16 +529,23 @@ def _run_multi_agent(
         ],
         "review_rounds": outcome.review_rounds,
     }
-    if outcome.review.status == ReviewStatus.FAILED:
+    if outcome.review.status == ReviewStatus.APPROVED:
+        ledger.emit(EventType.RUN_COMPLETED, final_payload)
+    else:
+        code = (
+            "REVIEW_REVISION_EXHAUSTED"
+            if outcome.review.status == ReviewStatus.NEEDS_REVISION
+            else "REVIEW_FAILED"
+        )
         ledger.emit(
             EventType.RUN_FAILED,
             {
-                "error": "Reviewer rejected the task result",
-                "error_code": "REVIEW_FAILED",
+                "error": outcome.review.summary,
+                "error_code": code,
+                "error_type": "review_error",
+                "retryable": False,
             },
         )
-    else:
-        ledger.emit(EventType.RUN_COMPLETED, final_payload)
 
 
 def build_provider(model: str | None = None) -> Provider:

@@ -18,7 +18,7 @@ class ReviewStatus(StrEnum):
 class Review:
     status: ReviewStatus
     summary: str
-    findings: tuple[str, ...] = ()
+    findings: tuple[str | dict[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -41,10 +41,18 @@ def parse_review(text: str) -> Review:
         ) from error
     if not isinstance(summary, str) or not summary.strip():
         raise ValueError("review summary must be a non-empty string")
-    if not isinstance(findings, list) or not all(
-        isinstance(x, str) for x in findings
-    ):
-        raise ValueError("review findings must be a string list")
+    if not isinstance(findings, list):
+        raise ValueError("expected findings array")
+    fields = {"step_id", "reason", "suggestion"}
+    for item in findings:
+        if isinstance(item, str) and item.strip():
+            continue
+        if (
+            not isinstance(item, dict)
+            or set(item) != fields
+            or not all(isinstance(v, str) and v.strip() for v in item.values())
+        ):
+            raise ValueError("invalid review finding")
     return Review(status, summary.strip(), tuple(findings))
 
 

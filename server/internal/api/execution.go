@@ -172,6 +172,15 @@ func decodeEvent(id uuid.UUID, ev *pb.RunEvent) (model.RunEvent, error) {
 			code, category, message = "RUNTIME_TIMEOUT", "timeout", "Runtime timed out"
 		} else if failure.Code == "MODEL_REQUEST_FAILED" {
 			code, category, message = "MODEL_REQUEST_FAILED", "model_error", "Model request failed"
+		} else if failure.Code == "REVIEW_FAILED" || failure.Code == "REVIEW_REVISION_EXHAUSTED" || failure.Code == "STEP_BUDGET_EXHAUSTED" {
+			code, category, message = failure.Code, "review_error", "Reviewer rejected the task result"
+			failure.Retryable = false
+			if code == "REVIEW_REVISION_EXHAUSTED" {
+				message = "Review revision limit reached"
+			}
+			if code == "STEP_BUDGET_EXHAUSTED" {
+				category, message = "budget_error", "Run step budget exhausted"
+			}
 		}
 		rec.Payload, _ = json.Marshal(map[string]any{"error": message, "error_code": code, "error_type": category, "source": "runtime", "retryable": failure.Retryable})
 	}

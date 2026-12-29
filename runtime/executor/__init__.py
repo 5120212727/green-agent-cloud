@@ -10,6 +10,10 @@ from runtime.planner import Plan, PlanStep
 from runtime.reviewer import Review, ReviewStatus
 
 
+class StepBudgetExceeded(RuntimeError):
+    """The shared Run-level execution budget has been exhausted."""
+
+
 @dataclass(frozen=True)
 class StepResult:
     step: PlanStep
@@ -31,6 +35,7 @@ def execute_workflow(
     review: Callable[[Plan, tuple[StepResult, ...], int], Review],
     *,
     max_review_rounds: int = 2,
+    max_total_steps: int | None = None,
 ) -> WorkflowResult:
     """Run steps after dependencies finish, then allow bounded revision rounds.
 
@@ -42,33 +47,25 @@ def execute_workflow(
         raise ValueError("max_review_rounds cannot be negative")
     order = plan.execution_order()
     results: dict[str, StepResult] = {}
-    current_review = Review(ReviewStatus.FAILED, "not reviewed")
+    total_steps = 0
+    current_review: Review = Review(ReviewStatus.FAILED, "not reviewed")
+    targets = {step.id for step in order}
     for round_number in range(max_review_rounds + 1):
-        targets = set(results)
-        if round_number == 0:
-            targets = {step.id for step in order}
-        elif results:
-            requested = set(current_review.findings)
-            targets = requested & results.keys()
-            if not targets:
-                targets = {step.id for step in order}
-            else:
-                changed = True
-                while changed:
-                    changed = False
-                    for step in order:
-                        if (
-                            step.id not in targets
-                            and set(step.depends_on) & targets
-                        ):
-                            targets.add(step.id)
-                            changed = True
         for step in order:
-            if step.id not in targets:
+            # Topological order propagates invalidation in one pass.
+            if step.id not in targets and targets.isdisjoint(step.depends_on):
                 continue
+            targets.add(step.id)
             inputs = {dep: results[dep].output for dep in step.depends_on}
-            output = execute_step(step, inputs, round_number + 1)
-            results[step.id] = StepResult(step, output, round_number + 1)
+            if round_number and targets:
+                inputs["__review"] = current_review.to_dict()
+            if max_total_steps is not None and total_steps >= max_total_steps:
+                raise StepBudgetExceeded("shared execution budget exhausted")
+            previous = results.get(step.id)
+            attempt = previous.attempts + 1 if previous else 1
+            output = execute_step(step, inputs, attempt)
+            total_steps += 1
+            results[step.id] = StepResult(step, output, attempt)
         snapshot = tuple(results[step.id] for step in order)
         current_review = review(plan, snapshot, round_number + 1)
         if current_review.status != ReviewStatus.NEEDS_REVISION:
@@ -79,6 +76,12 @@ def execute_workflow(
             return WorkflowResult(
                 plan, snapshot, current_review, round_number + 1
             )
+        targets = {
+            f if isinstance(f, str) else f["step_id"]
+            for f in current_review.findings
+        }
+        if not targets or not targets <= results.keys():
+            targets = set(results)
     raise AssertionError("unreachable workflow state")
 
 

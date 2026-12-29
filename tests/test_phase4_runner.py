@@ -85,7 +85,7 @@ def test_multi_agent_runner_streams_plan_steps_review_and_terminal() -> None:
         range(1, len(events) + 1)
     )
     assert {
-        event.step_id
+        json.loads(event.payload)["plan_step_id"]
         for event in events
         if event.event_type == "step.completed"
     } == {"inspect", "edit", "check"}
@@ -183,6 +183,55 @@ def test_multi_agent_failed_review_fails_the_run() -> None:
     assert any(event.event_type == "review.completed" for event in events)
 
 
+def test_multi_agent_revision_limit_emits_failed_run() -> None:
+    provider = JsonQueueProvider(
+        json.dumps(
+            {
+                "goal": "work",
+                "steps": [{"id": "edit", "title": "edit", "type": "edit"}],
+            }
+        ),
+        "first",
+        json.dumps(
+            {"status": "needs_revision", "summary": "fix", "findings": ["edit"]}
+        ),
+        "second",
+        json.dumps(
+            {
+                "status": "needs_revision",
+                "summary": "still broken",
+                "findings": ["edit"],
+            }
+        ),
+        "third",
+        json.dumps(
+            {
+                "status": "needs_revision",
+                "summary": "exhausted",
+                "findings": ["edit"],
+            }
+        ),
+    )
+    events = list(
+        execute(
+            run_id="phase4-exhausted",
+            task_id="t",
+            workspace=".",
+            prompt="work",
+            model="fake",
+            max_steps=5,
+            provider=provider,
+            registry={},
+            multi_agent=True,
+        )
+    )
+    assert events[-1].event_type == "run.failed"
+    assert (
+        json.loads(events[-1].payload)["error_code"]
+        == "REVIEW_REVISION_EXHAUSTED"
+    )
+
+
 def test_multi_agent_runner_reexecutes_reviewed_step() -> None:
     provider = JsonQueueProvider(
         json.dumps(
@@ -229,6 +278,8 @@ def test_multi_agent_runner_reexecutes_reviewed_step() -> None:
     completed = [
         event for event in events if event.event_type == "step.completed"
     ]
-    assert [event.step_id for event in completed] == ["edit", "check", "check"]
+    assert [
+        json.loads(event.payload)["plan_step_id"] for event in completed
+    ] == ["edit", "check", "check"]
     assert events[-1].event_type == "run.completed"
     assert provider.calls == 6

@@ -147,6 +147,17 @@ func TestPhaseTwoFlow(t *testing.T) {
 	if events.code != 200 || len(events.body["events"].([]any)) != 2 {
 		t.Fatalf("event replay: %d %v", events.code, events.body)
 	}
+	streamReq := httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+runID+"/events/stream?after=2", nil)
+	streamReq.Header.Set("Authorization", "Bearer "+token)
+	streamRec := httptest.NewRecorder()
+	router.ServeHTTP(streamRec, streamReq)
+	if streamRec.Code != 200 || streamRec.Header().Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("event stream response: %d %q", streamRec.Code, streamRec.Header().Get("Content-Type"))
+	}
+	streamBody := streamRec.Body.String()
+	if !strings.Contains(streamBody, "id: 3") || !strings.Contains(streamBody, "event: run.completed") || !strings.Contains(streamBody, "event: stream.end") {
+		t.Fatalf("event stream missing replay or end marker: %s", streamBody)
+	}
 	var last model.RunEvent
 	if err := gdb.Where("run_id=?", runID).Order("sequence DESC").First(&last).Error; err != nil {
 		t.Fatal(err)

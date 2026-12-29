@@ -48,6 +48,7 @@ func (s *Server) Register(r *gin.Engine) {
 	private.POST("/tasks/:id/cancel", s.cancelTask)
 	private.GET("/runs/:id", s.getRun)
 	private.GET("/runs/:id/events", s.listEvents)
+	private.GET("/runs/:id/events/stream", s.streamEvents)
 	private.GET("/runs/:id/steps", s.listSteps)
 	private.POST("/runs/:id/cancel", s.cancelRun)
 }

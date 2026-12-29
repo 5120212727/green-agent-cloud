@@ -2,10 +2,13 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"github.com/5120212727/green-agent-cloud/server/internal/model"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"net/http"
 	"strconv"
 	"time"
 )
@@ -56,6 +59,77 @@ func (s *Server) listEvents(c *gin.Context) {
 	}
 	c.JSON(200, gin.H{"events": events, "next_after": after, "has_more": more})
 }
+
+// streamEvents replays the persisted event ledger and then tails it until the
+// run reaches a terminal state or the client disconnects. PostgreSQL remains
+// the source of truth; polling is deliberately used as a fallback-safe first
+// implementation so a dropped notification can never lose an event.
+func (s *Server) streamEvents(c *gin.Context) {
+	run, ok := s.run(c)
+	if !ok {
+		return
+	}
+	afterValue := c.DefaultQuery("after", c.GetHeader("Last-Event-ID"))
+	after, err := strconv.ParseInt(afterValue, 10, 64)
+	if err != nil || after < 0 {
+		invalid(c)
+		return
+	}
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Connection", "keep-alive")
+	c.Header("X-Accel-Buffering", "no")
+	flusher, ok := c.Writer.(http.Flusher)
+	if !ok {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "streaming unsupported"})
+		return
+	}
+	terminal := func() bool {
+		return run.Status == model.StatusCompleted || run.Status == model.StatusFailed || run.Status == model.StatusCancelled || run.Status == model.StatusTimeout
+	}
+	write := func(events []model.RunEvent) error {
+		for _, event := range events {
+			data, err := json.Marshal(event)
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(c.Writer, "id: %d\nevent: %s\ndata: %s\n\n", event.Sequence, event.EventType, data); err != nil {
+				return err
+			}
+			after = event.Sequence
+		}
+		flusher.Flush()
+		return nil
+	}
+	for {
+		var events []model.RunEvent
+		if err := s.db.WithContext(c.Request.Context()).Where("run_id = ? AND sequence > ?", run.ID, after).Order("sequence ASC").Find(&events).Error; err != nil {
+			return
+		}
+		if err := write(events); err != nil {
+			return
+		}
+		if terminal() {
+			_, _ = fmt.Fprintf(c.Writer, "event: stream.end\ndata: %s\n\n", jsonString(map[string]any{"status": run.Status}))
+			flusher.Flush()
+			return
+		}
+		select {
+		case <-c.Request.Context().Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+		if err := s.db.WithContext(c.Request.Context()).First(&run, "id = ?", run.ID).Error; err != nil {
+			return
+		}
+	}
+}
+
+func jsonString(value any) string {
+	b, _ := json.Marshal(value)
+	return string(b)
+}
+
 func (s *Server) cancelTask(c *gin.Context) {
 	task, ok := s.task(c)
 	if !ok {

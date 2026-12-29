@@ -13,10 +13,14 @@ class JsonQueueProvider:
     def __init__(self, *texts: Any) -> None:
         self.texts = list(texts)
         self.calls = 0
+        self.prompts = []
 
     def respond(self, messages: Any, tools: Any = None) -> Any:
         self.calls += 1
+        self.prompts.append(messages[-1]["content"])
         text = self.texts.pop(0)
+        if isinstance(text, Exception):
+            raise text
         if isinstance(text, dict):
             return text
         return {
@@ -283,3 +287,123 @@ def test_multi_agent_runner_reexecutes_reviewed_step() -> None:
     ] == ["edit", "check", "check"]
     assert events[-1].event_type == "run.completed"
     assert provider.calls == 6
+
+
+PLAN = json.dumps(
+    {
+        "goal": "test",
+        "steps": [{"id": "a", "title": "inspect", "type": "analysis"}],
+    }
+)
+CALL = {
+    "choices": [
+        {
+            "message": {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "x",
+                        "type": "function",
+                        "function": {"name": "echo", "arguments": "{}"},
+                    }
+                ],
+            }
+        }
+    ]
+}
+OK = '{"status":"approved","summary":"done"}'
+REDO = json.dumps(
+    {
+        "status": "needs_revision",
+        "summary": "redo",
+        "findings": [
+            {
+                "step_id": "a",
+                "reason": "bad-input",
+                "suggestion": "change-input",
+            }
+        ],
+    }
+)
+
+
+def workflow(provider, limit=3):
+    return list(
+        execute(
+            run_id="test",
+            task_id="t",
+            workspace=".",
+            prompt="test",
+            model="fake",
+            max_steps=limit,
+            provider=provider,
+            registry={"echo": make_tool("echo", lambda _: "tool-proof")},
+            multi_agent=True,
+        )
+    )
+
+
+def test_shared_loops():
+    plan = json.loads(PLAN)
+    plan["steps"].append(
+        {"id": "b", "title": "verify", "type": "check", "depends_on": ["a"]}
+    )
+    provider = JsonQueueProvider(
+        json.dumps(plan), CALL, "done", CALL, "over", OK
+    )
+    events = workflow(provider)
+    assert provider.calls == 4
+    assert (
+        json.loads(events[-1].payload)["error_code"] == "STEP_BUDGET_EXHAUSTED"
+    )
+    assert events[-2].event_type == "step.failed"
+    assert events[-2].step_id == events[-3].step_id
+    assert json.loads(events[-2].payload)["plan_step_id"] == "b"
+    assert (
+        workflow(JsonQueueProvider(json.dumps(plan), CALL, "done", "last", OK))[
+            -1
+        ].event_type
+        == "run.completed"
+    )
+
+
+def test_revision_input_and_budget():
+    provider = JsonQueueProvider(
+        PLAN, CALL, "old-output", REDO, CALL, "over", OK
+    )
+    events = workflow(provider)
+    assert provider.calls == 5
+    assert all(
+        x in provider.prompts[4]
+        for x in ("old-output", "tool-proof", "bad-input", "change-input")
+    )
+    assert (
+        json.loads(events[-1].payload)["error_code"] == "STEP_BUDGET_EXHAUSTED"
+    )
+    starts = {
+        e.step_id: json.loads(e.payload)
+        for e in events
+        if e.event_type == "step.started"
+    }
+    assert len(starts) == 2
+    for event in events:
+        if event.step_id:
+            data = json.loads(event.payload)
+            assert data["plan_step_id"] == "a"
+            assert data["attempt"] == starts[event.step_id]["attempt"]
+            assert data["execution_step_id"] == event.step_id
+
+
+def test_model_timeout_in_each_role():
+    for prefix in ([], [PLAN], [PLAN, "done"], [PLAN, CALL]):
+        events = workflow(
+            JsonQueueProvider(*prefix, TimeoutError("private-value"))
+        )
+        assert [e.event_type for e in events].count("run.failed") == 1
+        assert events[-1].event_type == "run.failed"
+        detail = json.loads(events[-1].payload)
+        assert (
+            detail["error_code"] == "MODEL_REQUEST_FAILED"
+            and detail["retryable"]
+        )
+        assert all(b"private-value" not in e.payload for e in events)

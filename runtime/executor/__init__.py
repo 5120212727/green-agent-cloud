@@ -35,7 +35,6 @@ def execute_workflow(
     review: Callable[[Plan, tuple[StepResult, ...], int], Review],
     *,
     max_review_rounds: int = 2,
-    max_total_steps: int | None = None,
 ) -> WorkflowResult:
     """Run steps after dependencies finish, then allow bounded revision rounds.
 
@@ -47,8 +46,6 @@ def execute_workflow(
         raise ValueError("max_review_rounds cannot be negative")
     order = plan.execution_order()
     results: dict[str, StepResult] = {}
-    total_steps = 0
-    current_review: Review = Review(ReviewStatus.FAILED, "not reviewed")
     targets = {step.id for step in order}
     for round_number in range(max_review_rounds + 1):
         for step in order:
@@ -57,14 +54,9 @@ def execute_workflow(
                 continue
             targets.add(step.id)
             inputs = {dep: results[dep].output for dep in step.depends_on}
-            if round_number and targets:
-                inputs["__review"] = current_review.to_dict()
-            if max_total_steps is not None and total_steps >= max_total_steps:
-                raise StepBudgetExceeded("shared execution budget exhausted")
             previous = results.get(step.id)
             attempt = previous.attempts + 1 if previous else 1
             output = execute_step(step, inputs, attempt)
-            total_steps += 1
             results[step.id] = StepResult(step, output, attempt)
         snapshot = tuple(results[step.id] for step in order)
         current_review = review(plan, snapshot, round_number + 1)

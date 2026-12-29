@@ -228,6 +228,17 @@ def initial_messages(
     return [{"role": "system", "content": instructions}, user]
 
 
+def model_failure(error: Exception) -> dict[str, Any]:
+    return {
+        "error": "Model request failed",
+        "error_code": "MODEL_REQUEST_FAILED",
+        "error_type": type(error).__name__,
+        "retryable": is_retryable(error)
+        or isinstance(error, (TimeoutError, ConnectionError))
+        or (status_of(error) is None and isinstance(error.__cause__, OSError)),
+    }
+
+
 def run_agent(
     task: str,
     *,
@@ -323,17 +334,7 @@ def run_agent(
             if ledger is not None:
                 ledger.emit(
                     EventType.RUN_FAILED,
-                    {
-                        "error": "Model request failed",
-                        "error_code": "MODEL_REQUEST_FAILED",
-                        "error_type": type(error).__name__,
-                        "retryable": is_retryable(error)
-                        or isinstance(error, (TimeoutError, ConnectionError))
-                        or (
-                            status_of(error) is None
-                            and isinstance(error.__cause__, OSError)
-                        ),
-                    },
+                    model_failure(error),
                 )
             raise
 

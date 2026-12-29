@@ -193,3 +193,37 @@ func TestPhaseThreeCancelUncertainTool(t *testing.T) {
 		})
 	}
 }
+
+func TestPhaseFourStepCorrelation(t *testing.T) {
+	s, run := newJob(t)
+	ctx := t.Context()
+	_, err := s.claim(ctx, run.ID, "worker")
+	check(t, err)
+	id := uuid.NewString()
+	for i, kind := range []string{"run.created", "run.started", "step.started", "tool.called", "tool.completed", "step.failed", "run.failed"} {
+		ev := &pb.RunEvent{EventId: uuid.NewString(), RunId: run.ID.String(), Sequence: int64(i + 1), EventType: kind, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), Payload: []byte(`{}`)}
+		if i >= 2 && i <= 5 {
+			ev.StepId = id
+			ev.Payload = []byte(fmt.Sprintf(`{"plan_step_id":"inspect","execution_step_id":"%s","attempt":2,"call_id":"x"}`, id))
+		}
+		if kind == "step.failed" || kind == "run.failed" {
+			ev.Payload = []byte(`{"plan_step_id":"inspect","attempt":2,"error_code":"MODEL_REQUEST_FAILED","retryable":true,"error":"private-value"}`)
+		}
+		rec, err := decodeEvent(run.ID, ev)
+		check(t, err)
+		check(t, s.record(ctx, "worker", rec, retryEvent(rec)))
+	}
+	var count int
+	check(t, s.db.Raw(`SELECT count(DISTINCT e.event_type) FROM run_events e JOIN run_steps s USING(run_id,step_id)
+ WHERE e.run_id=? AND s.step_id=? AND s.status='failed' AND e.event_type IN ('step.started','tool.called','tool.completed','step.failed')
+ AND e.payload->>'plan_step_id'='inspect' AND e.payload->>'execution_step_id'=s.step_id AND e.payload->>'attempt'='2'
+ AND (e.event_type<>'step.failed' OR (e.payload->>'error_code'='MODEL_REQUEST_FAILED' AND e.payload::text NOT LIKE '%private-value%'))`, run.ID, id).Scan(&count).Error)
+	if count != 4 {
+		t.Fatalf("only %d event types linked to failed attempt", count)
+	}
+	var attempts int64
+	check(t, s.db.Model(&model.Run{}).Where("task_id=?", run.TaskID).Count(&attempts).Error)
+	if attempts != 1 {
+		t.Fatal("unexpected retry after tool call")
+	}
+}

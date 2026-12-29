@@ -44,7 +44,7 @@ Supplied by the control plane to start a run:
 | `workspace`| string | Absolute path the run operates on.             |
 | `prompt`   | string | The user prompt / instruction.                 |
 | `model`    | string | Model name; empty = runtime default.           |
-| `max_steps`| int32  | Step upper bound; 0 = runtime default.         |
+| `max_steps`| int32  | Model loop limit per Run (0 = runtime default). In multi-agent mode all Executor steps and revisions share this limit; Planner and Reviewer calls are excluded.         |
 
 ### `RunEvent`
 

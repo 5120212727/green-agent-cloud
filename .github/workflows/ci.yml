@@ -72,4 +72,4 @@ jobs:
         env:
           TEST_RABBITMQ_URL: amqp://guest:guest@127.0.0.1:5672/
           TEST_DATABASE_URL: postgres://postgres:test@127.0.0.1:5432/green_test?sslmode=disable
-        run: go test ./internal/db ./internal/api -run 'Test(MigrateFromLegacySchema|PhaseTwoFlow|PhaseThree)' -count=1
+        run: go test ./internal/db ./internal/api -run 'Test(MigrateFromLegacySchema|PhaseTwoFlow|PhaseThree|PhaseFour)' -count=1

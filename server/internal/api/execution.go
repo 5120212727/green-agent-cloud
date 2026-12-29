@@ -161,8 +161,10 @@ func decodeEvent(id uuid.UUID, ev *pb.RunEvent) (model.RunEvent, error) {
 	switch ev.EventType {
 	case "run.failed", "step.failed", "run.timeout":
 		var failure struct {
-			Code      string `json:"error_code"`
-			Retryable bool   `json:"retryable"`
+			PlanStepID string `json:"plan_step_id"`
+			Attempt    int    `json:"attempt"`
+			Code       string `json:"error_code"`
+			Retryable  bool   `json:"retryable"`
 		}
 		if err := json.Unmarshal(ev.Payload, &failure); err != nil {
 			return model.RunEvent{}, err
@@ -182,7 +184,13 @@ func decodeEvent(id uuid.UUID, ev *pb.RunEvent) (model.RunEvent, error) {
 				category, message = "budget_error", "Run step budget exhausted"
 			}
 		}
-		rec.Payload, _ = json.Marshal(map[string]any{"error": message, "error_code": code, "error_type": category, "source": "runtime", "retryable": failure.Retryable})
+		public := map[string]any{"error": message, "error_code": code, "error_type": category, "source": "runtime", "retryable": failure.Retryable}
+		if ev.EventType == "step.failed" && ev.StepId != "" && failure.PlanStepID != "" && failure.Attempt > 0 {
+			public["plan_step_id"] = failure.PlanStepID
+			public["execution_step_id"] = ev.StepId
+			public["attempt"] = failure.Attempt
+		}
+		rec.Payload, _ = json.Marshal(public)
 	}
 	if ev.StepId != "" {
 		rec.StepID = &ev.StepId

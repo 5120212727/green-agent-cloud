@@ -89,8 +89,8 @@ func TestMigrateFromLegacySchema(t *testing.T) {
 	if err := migrated.Table("schema_migrations").Count(&versions).Error; err != nil {
 		t.Fatal(err)
 	}
-	if versions != 7 {
-		t.Fatalf("got %d migration records, want 7", versions)
+	if versions != 8 {
+		t.Fatalf("got %d migration records, want 8", versions)
 	}
 	t.Run("approval constraints", func(t *testing.T) { checkApprovalConstraints(t, migrated, taskID, runID) })
 }

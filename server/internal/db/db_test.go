@@ -83,7 +83,7 @@ func TestMigrateFromLegacySchema(t *testing.T) {
 	if err := migrated.Table("schema_migrations").Count(&versions).Error; err != nil {
 		t.Fatal(err)
 	}
-	if versions != 4 {
-		t.Fatalf("got %d migration records, want 4", versions)
+	if versions != 5 {
+		t.Fatalf("got %d migration records, want 5", versions)
 	}
 }

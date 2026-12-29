@@ -158,6 +158,22 @@ func TestPhaseTwoFlow(t *testing.T) {
 	if !strings.Contains(streamBody, "id: 3") || !strings.Contains(streamBody, "event: run.completed") || !strings.Contains(streamBody, "event: stream.end") {
 		t.Fatalf("event stream missing replay or end marker: %s", streamBody)
 	}
+	firstStreamReq := httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+runID+"/events/stream", nil)
+	firstStreamReq.Header.Set("Authorization", "Bearer "+token)
+	firstStreamRec := httptest.NewRecorder()
+	router.ServeHTTP(firstStreamRec, firstStreamReq)
+	if firstStreamRec.Code != 200 || !strings.Contains(firstStreamRec.Body.String(), "id: 1") {
+		t.Fatalf("first SSE connection did not replay from zero: %d %s", firstStreamRec.Code, firstStreamRec.Body.String())
+	}
+	dualCursorReq := httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+runID+"/events/stream?after=2", nil)
+	dualCursorReq.Header.Set("Authorization", "Bearer "+token)
+	dualCursorReq.Header.Set("Last-Event-ID", "3")
+	dualCursorRec := httptest.NewRecorder()
+	router.ServeHTTP(dualCursorRec, dualCursorReq)
+	dualBody := dualCursorRec.Body.String()
+	if dualCursorRec.Code != 200 || strings.Contains(dualBody, "id: 3") || !strings.Contains(dualBody, "id: 4") {
+		t.Fatalf("Last-Event-ID did not take precedence: %d %s", dualCursorRec.Code, dualBody)
+	}
 	var last model.RunEvent
 	if err := gdb.Where("run_id=?", runID).Order("sequence DESC").First(&last).Error; err != nil {
 		t.Fatal(err)

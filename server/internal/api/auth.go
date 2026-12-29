@@ -82,7 +82,7 @@ func (s *Server) authenticate(c *gin.Context) {
 		return
 	}
 	var session model.Session
-	err := s.db.Where("token_hash = ? AND expires_at > now()", digest(fields[1])).First(&session).Error
+	err := s.db.WithContext(c.Request.Context()).Where("token_hash = ? AND expires_at > now()", digest(fields[1])).First(&session).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		unauthorized(c)
 		return
@@ -98,7 +98,7 @@ func (s *Server) authenticate(c *gin.Context) {
 
 func (s *Server) logout(c *gin.Context) {
 	session := c.MustGet("session").(model.Session)
-	if err := s.db.Delete(&session).Error; err != nil {
+	if err := s.db.WithContext(c.Request.Context()).Delete(&session).Error; err != nil {
 		s.failure(c, err)
 		return
 	}

@@ -19,7 +19,7 @@ func (s *Server) run(c *gin.Context) (model.Run, bool) {
 	if !ok {
 		return run, false
 	}
-	if err := s.db.Where("task_id IN (?)", s.ownedTasks(c).Select("id")).First(&run, "id = ?", id).Error; err != nil {
+	if err := s.db.WithContext(c.Request.Context()).Where("task_id IN (?)", s.ownedTasks(c).Select("id")).First(&run, "id = ?", id).Error; err != nil {
 		s.failure(c, err)
 		return run, false
 	}
@@ -46,7 +46,7 @@ func (s *Server) listEvents(c *gin.Context) {
 		return
 	}
 	var events []model.RunEvent
-	if err := s.db.Where("run_id = ? AND sequence > ?", run.ID, after).Order("sequence ASC").Limit(limit + 1).Find(&events).Error; err != nil {
+	if err := s.db.WithContext(c.Request.Context()).Where("run_id = ? AND sequence > ?", run.ID, after).Order("sequence ASC").Limit(limit + 1).Find(&events).Error; err != nil {
 		s.failure(c, err)
 		return
 	}
@@ -69,10 +69,15 @@ func (s *Server) streamEvents(c *gin.Context) {
 	if !ok {
 		return
 	}
-	afterValue := c.DefaultQuery("after", c.GetHeader("Last-Event-ID"))
-	after, err := strconv.ParseInt(afterValue, 10, 64)
-	if err != nil || after < 0 {
+	after, ok := streamCursor(c)
+	if !ok {
 		invalid(c)
+		return
+	}
+	session := c.MustGet("session").(model.Session)
+	var events []model.RunEvent
+	if err := s.db.WithContext(c.Request.Context()).Where("run_id = ? AND sequence > ?", run.ID, after).Order("sequence ASC").Find(&events).Error; err != nil {
+		s.failure(c, err)
 		return
 	}
 	c.Header("Content-Type", "text/event-stream")
@@ -84,11 +89,9 @@ func (s *Server) streamEvents(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "streaming unsupported"})
 		return
 	}
-	terminal := func() bool {
-		return run.Status == model.StatusCompleted || run.Status == model.StatusFailed || run.Status == model.StatusCancelled || run.Status == model.StatusTimeout
-	}
-	write := func(events []model.RunEvent) error {
-		for _, event := range events {
+	started := false
+	write := func(batch []model.RunEvent) error {
+		for _, event := range batch {
 			data, err := json.Marshal(event)
 			if err != nil {
 				return err
@@ -97,15 +100,15 @@ func (s *Server) streamEvents(c *gin.Context) {
 				return err
 			}
 			after = event.Sequence
+			started = true
 		}
 		flusher.Flush()
 		return nil
 	}
+	terminal := func() bool {
+		return run.Status == model.StatusCompleted || run.Status == model.StatusFailed || run.Status == model.StatusCancelled || run.Status == model.StatusTimeout
+	}
 	for {
-		var events []model.RunEvent
-		if err := s.db.WithContext(c.Request.Context()).Where("run_id = ? AND sequence > ?", run.ID, after).Order("sequence ASC").Find(&events).Error; err != nil {
-			return
-		}
 		if err := write(events); err != nil {
 			return
 		}
@@ -119,10 +122,49 @@ func (s *Server) streamEvents(c *gin.Context) {
 			return
 		case <-time.After(100 * time.Millisecond):
 		}
+		if !s.sessionActive(c.Request.Context(), session) {
+			return
+		}
 		if err := s.db.WithContext(c.Request.Context()).First(&run, "id = ?", run.ID).Error; err != nil {
+			if !started {
+				s.failure(c, err)
+			}
+			return
+		}
+		events = nil
+		if err := s.db.WithContext(c.Request.Context()).Where("run_id = ? AND sequence > ?", run.ID, after).Order("sequence ASC").Find(&events).Error; err != nil {
 			return
 		}
 	}
+}
+
+func streamCursor(c *gin.Context) (int64, bool) {
+	afterValue, afterSet := c.GetQuery("after")
+	lastID := c.GetHeader("Last-Event-ID")
+	if lastID != "" {
+		if cursor, err := strconv.ParseInt(lastID, 10, 64); err == nil && cursor >= 0 {
+			return cursor, true
+		}
+		if !afterSet {
+			return 0, false
+		}
+	}
+	if !afterSet || afterValue == "" {
+		return 0, true
+	}
+	cursor, err := strconv.ParseInt(afterValue, 10, 64)
+	if err != nil || cursor < 0 {
+		return 0, false
+	}
+	return cursor, true
+}
+
+func (s *Server) sessionActive(ctx context.Context, session model.Session) bool {
+	var count int64
+	err := s.db.WithContext(ctx).Model(&model.Session{}).
+		Where("token_hash = ? AND expires_at > now()", session.TokenHash).
+		Count(&count).Error
+	return err == nil && count == 1
 }
 
 func jsonString(value any) string {

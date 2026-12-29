@@ -27,6 +27,7 @@ const (
 )
 
 var (
+	ErrApprovalInvalidAudit  = errors.New("invalid approval audit fields")
 	ErrApprovalNotPending    = errors.New("approval request is not pending")
 	ErrApprovalInvalidStatus = errors.New("invalid approval status")
 	ErrApprovalInvalidRisk   = errors.New("invalid approval risk")
@@ -45,7 +46,7 @@ type ApprovalRequest struct {
 	RequestedAt      time.Time      `json:"requested_at"`
 	ResolvedAt       *time.Time     `json:"resolved_at,omitempty"`
 	ResolvedBy       *uuid.UUID     `json:"resolved_by,omitempty"`
-	ResolutionReason string         `json:"resolution_reason,omitempty"`
+	ResolutionReason *string        `gorm:"type:text" json:"resolution_reason,omitempty"`
 }
 
 func (a ApprovalRequest) IsPending() bool { return a.Status == ApprovalPending }
@@ -59,6 +60,9 @@ func NewApprovalRequest(runID uuid.UUID, stepID *string, toolCallID, toolName st
 	if runID == uuid.Nil || toolCallID == "" || toolName == "" {
 		return ApprovalRequest{}, errors.New("approval request requires run, tool call and tool name")
 	}
+	if at.IsZero() {
+		return ApprovalRequest{}, ErrApprovalInvalidAudit
+	}
 	if len(arguments) == 0 {
 		arguments = []byte(`{}`)
 	}
@@ -70,15 +74,26 @@ func (a *ApprovalRequest) Resolve(status ApprovalStatus, actor uuid.UUID, reason
 		return ErrApprovalNotPending
 	}
 	switch status {
-	case ApprovalApproved, ApprovalRejected, ApprovalExpired, ApprovalCancelled:
+	case ApprovalApproved, ApprovalRejected:
+		if actor == uuid.Nil {
+			return ErrApprovalInvalidAudit
+		}
+	case ApprovalExpired, ApprovalCancelled:
+	// System actions may omit the actor.
 	default:
 		return ErrApprovalInvalidStatus
+	}
+	if a.ResolvedAt != nil || a.ResolvedBy != nil || a.ResolutionReason != nil ||
+		a.RequestedAt.IsZero() || at.IsZero() || at.Before(a.RequestedAt) {
+		return ErrApprovalInvalidAudit
 	}
 	a.Status = status
 	a.ResolvedAt = &at
 	if actor != uuid.Nil {
 		a.ResolvedBy = &actor
 	}
-	a.ResolutionReason = reason
+	if reason != "" {
+		a.ResolutionReason = &reason
+	}
 	return nil
 }

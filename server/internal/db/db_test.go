@@ -1,14 +1,17 @@
 package db
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/5120212727/green-agent-cloud/server/internal/model"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
@@ -83,7 +86,59 @@ func TestMigrateFromLegacySchema(t *testing.T) {
 	if err := migrated.Table("schema_migrations").Count(&versions).Error; err != nil {
 		t.Fatal(err)
 	}
-	if versions != 5 {
-		t.Fatalf("got %d migration records, want 5", versions)
+	if versions != 6 {
+		t.Fatalf("got %d migration records, want 6", versions)
+	}
+	t.Run("approval constraints", func(t *testing.T) { checkApprovalConstraints(t, migrated, taskID, runID) })
+}
+
+func checkApprovalConstraints(t *testing.T, conn *gorm.DB, taskID, runID uuid.UUID) {
+	other, actor := uuid.New(), uuid.New()
+	if err := conn.Exec("INSERT INTO users(id,username,email,password_hash,created_at) VALUES (?, 'reviewer','reviewer-unique@example.org','unused',now())", actor).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Exec("INSERT INTO runs(id,task_id,status,created_at) VALUES (?,?,'running',now())", other, taskID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Exec("INSERT INTO run_steps(run_id,step_id,status,started_at) VALUES (?,'exec-a','running',now()),(?,'exec-b','running',now())", runID, other).Error; err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	step := "exec-a"
+	a, err := model.NewApprovalRequest(runID, &step, "call", "write", nil, model.ApprovalRiskHigh, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Create(&a).Error; err != nil {
+		t.Fatal(err)
+	}
+	check := func(name string, step any, status string, at, by, reason any, want string) {
+		t.Run(name, func(t *testing.T) {
+			err := conn.Exec("INSERT INTO approval_requests(id,run_id,step_id,tool_call_id,tool_name,risk_level,status,requested_at,resolved_at,resolved_by,resolution_reason) VALUES (?,?,?,?,'write','high',?,?,?,?,?)", uuid.New(), runID, step, name, status, now, at, by, reason).Error
+			if want == "" && err == nil {
+				return
+			}
+			var pg *pgconn.PgError
+			if !errors.As(err, &pg) || pg.ConstraintName != want || want == "" {
+				t.Fatalf("want constraint %q, got %v", want, err)
+			}
+		})
+	}
+	check("without step", nil, "pending", nil, nil, nil, "")
+	check("other run", "exec-b", "pending", nil, nil, nil, "approval_run_step_fk")
+	check("missing step", "missing", "pending", nil, nil, nil, "approval_run_step_fk")
+	const audit = "approval_resolution_consistent"
+	check("pending time", nil, "pending", now, nil, nil, audit)
+	check("pending actor", nil, "pending", nil, actor, nil, audit)
+	check("pending reason", nil, "pending", nil, nil, "", audit)
+	for _, status := range []string{"approved", "rejected", "expired", "cancelled"} {
+		check(status+" missing time", nil, status, nil, actor, nil, audit)
+		check(status+" early", nil, status, now.Add(-time.Second), actor, nil, audit)
+		check(status+" user", nil, status, now, actor, "reviewed", "")
+		want := ""
+		if status == "approved" || status == "rejected" {
+			want = audit
+		}
+		check(status+" system", nil, status, now, nil, nil, want)
 	}
 }

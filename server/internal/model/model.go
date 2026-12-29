@@ -96,13 +96,14 @@ type Run struct {
 // RunEvent is one append-only record from a run's event ledger. Payload is
 // stored as JSONB so it can be queried and replayed without decoding.
 type RunEvent struct {
-	ID        uuid.UUID       `gorm:"type:uuid;primaryKey" json:"id"`
-	RunID     uuid.UUID       `gorm:"type:uuid;index;not null" json:"run_id"`
-	Sequence  int64           `gorm:"not null" json:"sequence"`
-	EventType string          `gorm:"index" json:"event_type"`
-	StepID    *string         `json:"step_id,omitempty"`
-	Payload   json.RawMessage `gorm:"type:jsonb" json:"payload"`
-	CreatedAt time.Time       `json:"created_at"`
+	ID              uuid.UUID       `gorm:"type:uuid;primaryKey" json:"id"`
+	RunID           uuid.UUID       `gorm:"type:uuid;index;not null" json:"run_id"`
+	RuntimeSequence *int64          `json:"-"`
+	Sequence        int64           `gorm:"not null" json:"sequence"`
+	EventType       string          `gorm:"index" json:"event_type"`
+	StepID          *string         `json:"step_id,omitempty"`
+	Payload         json.RawMessage `gorm:"type:jsonb" json:"payload"`
+	CreatedAt       time.Time       `json:"created_at"`
 }
 
 // RunStep is projected in the same transaction as its source events.

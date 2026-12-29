@@ -30,7 +30,7 @@ func TestApprovalDecisionAPIIsAtomicAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	t.Cleanup(func() { pool.Close() })
 
 	owner := model.User{ID: uuid.New(), Username: "approval-owner-" + uuid.NewString(), Email: uuid.NewString() + "@example.org", PasswordHash: "unused"}
 	other := model.User{ID: uuid.New(), Username: "approval-other-" + uuid.NewString(), Email: uuid.NewString() + "@example.org", PasswordHash: "unused"}
@@ -61,7 +61,7 @@ func TestApprovalDecisionAPIIsAtomicAndIdempotent(t *testing.T) {
 		gdb.Where("run_id = ?", run.ID).Delete(&model.RunStep{})
 		gdb.Where("id = ?", run.ID).Delete(&model.Run{})
 		gdb.Where("id = ?", task.ID).Delete(&model.Task{})
-		gdb.Where("id = ?", project.ID).Delete(&model.Project{})
+		gdb.Unscoped().Where("id = ?", project.ID).Delete(&model.Project{})
 		gdb.Where("id IN ?", []uuid.UUID{owner.ID, other.ID}).Delete(&model.User{})
 	})
 
@@ -197,7 +197,9 @@ func TestApprovalDecisionAPIIsAtomicAndIdempotent(t *testing.T) {
 	if rolledBack.Status != model.ApprovalPending || rolledBack.ResolvedAt != nil || rolledBack.ResolvedBy != nil {
 		t.Fatalf("decision survived failed event insert: %+v", rolledBack)
 	}
-	if err := gdb.Model(&model.RunEvent{}).Where("run_id = ?", run.ID).Count(new(int64)).Error; err != nil {
-		t.Fatal(err)
+	var count int64
+	check(t, gdb.Model(&model.RunEvent{}).Where("run_id = ?", run.ID).Count(&count).Error)
+	if count != 3 {
+		t.Fatalf("failed decision changed event count: %d", count)
 	}
 }

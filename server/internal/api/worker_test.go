@@ -73,7 +73,8 @@ func TestPhaseThreeRecovery(t *testing.T) {
 	check(t, s.renew(ctx, run))
 	for i, kind := range []string{"run.created", "run.started", "step.started"} {
 		event := interrupted(run.ID, kind)
-		event.Sequence = int64(i + 1)
+		source := int64(i + 1)
+		event.RuntimeSequence = &source
 		if i == 2 {
 			step := "step-one"
 			event.StepID = &step

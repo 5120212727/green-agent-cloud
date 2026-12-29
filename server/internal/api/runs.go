@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"net/http"
 	"strconv"
 	"time"
@@ -218,6 +219,15 @@ func (s *Server) cancelAttempt(ctx context.Context, taskID, target uuid.UUID) (b
 			return err
 		}
 		if run.WorkerID != "" {
+			// Never wait on an active worker's Run lock while holding Task.
+			return cancelPendingApprovals(tx, run.ID)
+		}
+		// Claim also locks Task first, so this attempt remains unclaimed.
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&run, "id=?", run.ID).Error; err != nil {
+			return err
+		}
+		if terminal(run.Status) {
+			run = model.Run{}
 			return nil
 		}
 		if err := tx.Exec(`DELETE FROM run_outbox WHERE run_id=? AND NOT dead`, run.ID).Error; err != nil {

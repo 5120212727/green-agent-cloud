@@ -79,6 +79,9 @@ func TestMigrateFromLegacySchema(t *testing.T) {
 	if err := migrated.First(&event, "id = ?", eventID).Error; err != nil {
 		t.Fatal(err)
 	}
+	if event.RuntimeSequence == nil || *event.RuntimeSequence != 1 || event.Sequence != 1 {
+		t.Fatalf("legacy event order changed: %+v", event)
+	}
 	if string(event.Payload) != "{}" {
 		t.Fatalf("legacy event payload changed: %s", event.Payload)
 	}
@@ -86,8 +89,8 @@ func TestMigrateFromLegacySchema(t *testing.T) {
 	if err := migrated.Table("schema_migrations").Count(&versions).Error; err != nil {
 		t.Fatal(err)
 	}
-	if versions != 6 {
-		t.Fatalf("got %d migration records, want 6", versions)
+	if versions != 7 {
+		t.Fatalf("got %d migration records, want 7", versions)
 	}
 	t.Run("approval constraints", func(t *testing.T) { checkApprovalConstraints(t, migrated, taskID, runID) })
 }

@@ -155,7 +155,8 @@ func decodeEvent(id uuid.UUID, ev *pb.RunEvent) (model.RunEvent, error) {
 	if err != nil {
 		return model.RunEvent{}, err
 	}
-	rec := model.RunEvent{ID: eventID, RunID: id, Sequence: ev.Sequence, EventType: ev.EventType, CreatedAt: created, Payload: ev.Payload}
+	source := ev.Sequence
+	rec := model.RunEvent{ID: eventID, RunID: id, RuntimeSequence: &source, EventType: ev.EventType, CreatedAt: created, Payload: ev.Payload}
 	// Only allow public classifications across the Runtime boundary. Raw
 	// provider errors must never reach run_events or runs.error.
 	switch ev.EventType {
@@ -297,29 +298,37 @@ func (s *Server) recordOnce(ctx context.Context, worker string, rec model.RunEve
 	})
 }
 
-func commitEvent(tx *gorm.DB, run model.Run, rec model.RunEvent, retry bool) error {
-	var next int64
-	if err := tx.Raw("SELECT COALESCE(MAX(sequence),0)+1 FROM run_events WHERE run_id=?", run.ID).Scan(&next).Error; err != nil {
+// All writers hold the Run lock until the ledger insert commits.
+func appendLedger(tx *gorm.DB, rec model.RunEvent) error {
+	if err := tx.Raw("SELECT COALESCE(MAX(sequence),0)+1 FROM run_events WHERE run_id=?", rec.RunID).Scan(&rec.Sequence).Error; err != nil {
 		return err
 	}
-	if rec.Sequence == 0 {
-		rec.Sequence = next
-	} else if rec.Sequence < next {
-		// Compare JSONB semantically and timestamps at PostgreSQL precision.
-		var identical bool
-		err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM run_events
-                WHERE run_id=? AND sequence=? AND id=? AND event_type=?
-                  AND step_id IS NOT DISTINCT FROM ? AND payload=CAST(? AS jsonb)
-                  AND created_at=?)`, run.ID, rec.Sequence, rec.ID, rec.EventType, rec.StepID, string(rec.Payload), rec.CreatedAt.Truncate(time.Microsecond)).Scan(&identical).Error
-		if err != nil {
+	return tx.Create(&rec).Error
+}
+
+func commitEvent(tx *gorm.DB, run model.Run, rec model.RunEvent, retry bool) error {
+	if rec.RuntimeSequence != nil {
+		var next int64
+		if err := tx.Raw("SELECT COALESCE(MAX(runtime_sequence),0)+1 FROM run_events WHERE run_id=?", run.ID).Scan(&next).Error; err != nil {
 			return err
 		}
-		if identical {
-			return nil
+		if *rec.RuntimeSequence < next {
+			// Compare JSONB semantically and timestamps at PostgreSQL precision.
+			var identical bool
+			err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM run_events
+                WHERE run_id=? AND runtime_sequence=? AND id=? AND event_type=?
+                  AND step_id IS NOT DISTINCT FROM ? AND payload=CAST(? AS jsonb)
+                  AND created_at=?)`, run.ID, *rec.RuntimeSequence, rec.ID, rec.EventType, rec.StepID, string(rec.Payload), rec.CreatedAt.Truncate(time.Microsecond)).Scan(&identical).Error
+			if err != nil {
+				return err
+			}
+			if identical {
+				return nil
+			}
+			return errors.New("conflicting event at existing sequence")
+		} else if *rec.RuntimeSequence != next || (rec.EventType == "run.created" && next != 1) {
+			return errors.New("unexpected event sequence")
 		}
-		return errors.New("conflicting event at existing sequence")
-	} else if rec.Sequence != next || (rec.EventType == "run.created" && next != 1) {
-		return errors.New("unexpected event sequence")
 	}
 	status, err := transition(run.Status, rec.EventType)
 	if err != nil {
@@ -343,7 +352,7 @@ func commitEvent(tx *gorm.DB, run model.Run, rec model.RunEvent, retry bool) err
 			}
 		}
 	}
-	if err := tx.Create(&rec).Error; err != nil {
+	if err := appendLedger(tx, rec); err != nil {
 		return err
 	}
 	// Take the task lock only after the potentially slow event insert. A
@@ -406,5 +415,11 @@ func commitEvent(tx *gorm.DB, run model.Run, rec model.RunEvent, retry bool) err
 	if err := tx.Model(&run).Updates(changes).Error; err != nil {
 		return err
 	}
-	return finishTask(tx, run, status, retry)
+	if err := finishTask(tx, run, status, retry); err != nil {
+		return err
+	}
+	if terminal(status) {
+		return cancelPendingApprovals(tx, run.ID)
+	}
+	return nil
 }

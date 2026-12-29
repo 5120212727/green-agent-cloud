@@ -1,11 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/5120212727/green-agent-cloud/server/internal/model"
 	"github.com/gin-gonic/gin"
@@ -14,11 +16,53 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-type approvalDecision struct {
-	Reason string `json:"reason" binding:"max=2000"`
+type approvalResult struct {
+	ID               uuid.UUID            `json:"id"`
+	RunID            uuid.UUID            `json:"run_id"`
+	StepID           *string              `json:"step_id,omitempty"`
+	ToolCallID       string               `json:"tool_call_id"`
+	Status           model.ApprovalStatus `json:"status"`
+	ResolvedBy       *uuid.UUID           `json:"resolved_by"`
+	ResolvedAt       *time.Time           `json:"resolved_at"`
+	ResolutionReason *string              `json:"resolution_reason,omitempty"`
 }
 
-var errApprovalAlreadyResolved = errors.New("approval request already resolved")
+func decisionReason(body io.Reader) (string, bool) {
+	raw, err := io.ReadAll(body) // bounded by the API group's MaxBytesReader
+	if err != nil || !utf8.Valid(raw) {
+		return "", false
+	}
+	raw = bytes.Trim(raw, " \r\n\t")
+	if len(raw) == 0 {
+		return "", true
+	}
+	if !json.Valid(raw) || raw[0] != '{' {
+		return "", false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if _, err := dec.Token(); err != nil {
+		return "", false
+	}
+	if !dec.More() {
+		return "", true
+	}
+	key, err := dec.Token()
+	if err != nil || key != "reason" {
+		return "", false
+	}
+	var reason *string
+	if dec.Decode(&reason) != nil || reason == nil || dec.More() || strings.ContainsRune(*reason, 0) || utf8.RuneCountInString(*reason) > 2000 {
+		return "", false
+	}
+	return strings.TrimSpace(*reason), true
+}
+
+func cancelPendingApprovals(tx *gorm.DB, id uuid.UUID) error {
+	return tx.Exec(`UPDATE approval_requests SET status='cancelled', resolved_at=GREATEST(clock_timestamp(),requested_at)
+ WHERE run_id=? AND status='pending'`, id).Error
+}
+
+var errApprovalConflict = errors.New("approval decision unavailable")
 
 func (s *Server) approve(c *gin.Context) { s.resolveApproval(c, model.ApprovalApproved) }
 func (s *Server) reject(c *gin.Context)  { s.resolveApproval(c, model.ApprovalRejected) }
@@ -28,67 +72,64 @@ func (s *Server) resolveApproval(c *gin.Context, decision model.ApprovalStatus) 
 	if !ok {
 		return
 	}
-	var req approvalDecision
-	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+	reason, ok := decisionReason(c.Request.Body)
+	if !ok {
 		invalid(c)
 		return
 	}
 	actor := userID(c)
-	var approval model.ApprovalRequest
+	var a model.ApprovalRequest
 	err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
-		// Scope the locked row to the caller's projects so a foreign approval
-		// remains indistinguishable from a missing ID.
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("id = ? AND run_id IN (SELECT r.id FROM runs r JOIN tasks t ON t.id=r.task_id JOIN projects p ON p.id=t.project_id WHERE p.owner_id=?)", id, actor).
-			First(&approval).Error; err != nil {
-			return err
-		}
-		if approval.Status == decision {
-			return nil // Replaying the same decision never appends a second event.
-		}
-		if !approval.IsPending() {
-			return errApprovalAlreadyResolved
-		}
-		at := time.Now().UTC()
-		if err := approval.Resolve(decision, actor, strings.TrimSpace(req.Reason), at); err != nil {
-			return err
-		}
-		// Worker event writes lock the Run row too. Taking this lock before
-		// allocating a sequence keeps the approval event inside the same ledger.
+		// Lock Run before Approval. Cancellation of a leased run locks Task and
+		// pending approvals only; never acquire a Task lock on this path.
 		var run model.Run
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&run, "id = ?", approval.RunID).Error; err != nil {
+		lock := clause.Locking{Strength: "UPDATE"}
+		if err := tx.Clauses(lock).Where("task_id IN (?)", s.ownedTasks(c).Select("id")).
+			First(&run, "id=(SELECT run_id FROM approval_requests WHERE id=?)", id).Error; err != nil {
 			return err
 		}
-		result := tx.Model(&model.ApprovalRequest{}).
-			Where("id = ? AND status = ?", approval.ID, model.ApprovalPending).
-			Updates(map[string]any{"status": approval.Status, "resolved_at": approval.ResolvedAt, "resolved_by": approval.ResolvedBy, "resolution_reason": approval.ResolutionReason})
+		if err := tx.Clauses(lock).Omit("arguments").First(&a, "id=? AND run_id=?", id, run.ID).Error; err != nil {
+			return err
+		}
+		var task struct {
+			Status          model.RunStatus
+			CancelRequested bool
+		}
+		if err := tx.Table("tasks").Select("status,cancel_requested").Where("id=? AND project_id IN (?)", run.TaskID, ownedProjects(tx, actor).Select("id")).Take(&task).Error; err != nil {
+			return err
+		}
+		if a.Status == decision {
+			return nil
+		}
+		if !a.IsPending() || terminal(run.Status) || terminal(task.Status) || run.CancelRequested || task.CancelRequested {
+			return errApprovalConflict
+		}
+		at := time.Now().UTC().Truncate(time.Microsecond)
+		if err := a.Resolve(decision, actor, reason, at); err != nil {
+			return err
+		}
+		result := tx.Model(&model.ApprovalRequest{}).Where("id=? AND status='pending'", id).Updates(map[string]any{
+			"status": decision, "resolved_at": at, "resolved_by": actor, "resolution_reason": a.ResolutionReason,
+		})
 		if result.Error != nil {
 			return result.Error
 		}
 		if result.RowsAffected != 1 {
-			return errApprovalAlreadyResolved
+			return errApprovalConflict
 		}
-		var next int64
-		if err := tx.Raw("SELECT COALESCE(MAX(sequence),0)+1 FROM run_events WHERE run_id=?", run.ID).Scan(&next).Error; err != nil {
-			return err
-		}
-		payload, err := json.Marshal(gin.H{"approval_id": approval.ID, "status": decision, "resolved_by": actor, "reason": approval.ResolutionReason})
+		payload, err := json.Marshal(gin.H{"approval_id": id, "status": decision, "resolved_by": actor, "reason": a.ResolutionReason})
 		if err != nil {
 			return err
 		}
-		return tx.Create(&model.RunEvent{ID: uuid.New(), RunID: run.ID, Sequence: next, EventType: "approval." + string(decision), CreatedAt: at, Payload: payload}).Error
+		return appendLedger(tx, model.RunEvent{ID: uuid.New(), RunID: run.ID, StepID: a.StepID, EventType: "approval." + string(decision), CreatedAt: at, Payload: payload})
 	})
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		s.failure(c, err)
-		return
-	}
-	if errors.Is(err, errApprovalAlreadyResolved) {
-		c.JSON(409, gin.H{"error": "approval request already resolved"})
+	if errors.Is(err, errApprovalConflict) {
+		c.JSON(409, gin.H{"error": err.Error()})
 		return
 	}
 	if err != nil {
 		s.failure(c, err)
 		return
 	}
-	c.JSON(200, approval)
+	c.JSON(200, approvalResult{ID: a.ID, RunID: a.RunID, StepID: a.StepID, ToolCallID: a.ToolCallID, Status: a.Status, ResolvedBy: a.ResolvedBy, ResolvedAt: a.ResolvedAt, ResolutionReason: a.ResolutionReason})
 }

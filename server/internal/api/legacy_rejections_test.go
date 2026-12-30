@@ -49,7 +49,7 @@ func TestLegacyRuntimeRejections(t *testing.T) {
 			user, project, task := uuid.New(), uuid.New(), uuid.New()
 			run := model.Run{ID: uuid.New(), TaskID: task, Status: model.StatusCompleted, AttemptCount: 1}
 			check(t, tx.Create(&model.User{ID: user, Username: "legacy", Email: "old@example.org"}).Error)
-			check(t, tx.Create(&model.Project{ID: project, OwnerID: user, Name: "legacy"}).Error)
+			check(t, tx.Omit("CreationKey", "CreationHash").Create(&model.Project{ID: project, OwnerID: user, Name: "legacy"}).Error)
 			check(t, tx.Create(&model.Task{ID: task, CreatorID: user, ProjectID: project, Status: model.StatusCompleted, AttemptCount: 1}).Error)
 			check(t, tx.Create(&run).Error)
 			step := "exec-1"

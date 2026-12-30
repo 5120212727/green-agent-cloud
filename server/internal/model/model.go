@@ -43,6 +43,8 @@ type Session struct {
 }
 
 type Project struct {
+	CreationKey   *string        `json:"-"`
+	CreationHash  *string        `json:"-"`
 	ID            uuid.UUID      `gorm:"type:uuid;primaryKey" json:"id"`
 	OwnerID       uuid.UUID      `gorm:"type:uuid;not null;index" json:"owner_id"`
 	Name          string         `json:"name"`

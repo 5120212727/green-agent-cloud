@@ -151,3 +151,126 @@ test("late project list cannot replace another account; 401 signs out", async ({
   await click(page, "刷新列表");
   await expect(page.locator("h1")).toHaveText("欢迎回来");
 });
+
+test.describe("project creation recovery", () => {
+  test.skip(process.env.GREEN_AUTH_E2E !== "1", "requires disposable API");
+  const path = "/api/v1/projects";
+  test("lost 201 replays the committed project; a new form can reuse the name", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await switchTo(page, await account(page));
+    await page.goto("/#projects");
+    await page.reload();
+    await click(page, "新建项目");
+    await page.getByLabel("项目名称").fill("retry");
+    let first;
+    await page.route(
+      "**/api/v1/projects",
+      async (route) => {
+        const result = await route.fetch();
+        expect(result.status()).toBe(201);
+        first = await result.json();
+        await route.abort();
+      },
+      { times: 1 },
+    );
+    await click(page, "保存项目");
+    await expect(page.getByRole("alert")).toContainText("创建结果未确认");
+    const replay = page.waitForResponse("**/api/v1/projects");
+    await click(page, "保存项目");
+    const response = await replay;
+    expect(response.status()).toBe(200);
+    expect((await response.json()).id).toBe(first.id);
+    await click(page, "返回列表");
+    await expect(page.locator(".projects strong")).toHaveText(["retry"]);
+    await page.reload();
+    await expect(page.locator(".projects strong")).toHaveText(["retry"]);
+    await click(page, "新建项目");
+    await page.getByLabel("项目名称").fill("retry");
+    await click(page, "保存项目");
+    await click(page, "返回列表");
+    await page.reload();
+    await expect(page.locator(".projects strong")).toHaveText([
+      "retry",
+      "retry",
+    ]);
+  });
+  test("concurrent creation is scoped by owner and normalized initial content", async ({
+    page,
+  }) => {
+    const headers = { Authorization: "Bearer " + (await account(page)) };
+    const data = { name: " 春茶🌱 ", idempotency_key: randomUUID() };
+    const create = (fields = {}) =>
+      page.request.post(path, { headers, data: { ...data, ...fields } });
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () => create()),
+    );
+    expect(results.map((r) => r.status()).sort()).toEqual([
+      200, 200, 200, 200, 200, 200, 200, 201,
+    ]);
+    const projects = await Promise.all(results.map((r) => r.json()));
+    const id = projects[0].id;
+    expect(projects.every((p) => p.id === id)).toBe(true);
+    expect(
+      (
+        await create({
+          name: "春茶🌱",
+          default_branch: "main",
+          repository_url: "",
+        })
+      ).status(),
+    ).toBe(200);
+    expect((await create({ default_branch: "dev" })).status()).toBe(409);
+    expect(
+      (
+        await page.request.post(path, {
+          headers: { Authorization: "Bearer " + (await account(page)) },
+          data,
+        })
+      ).status(),
+    ).toBe(201);
+    expect(
+      (
+        await page.request.patch(path + "/" + id, {
+          headers,
+          data: { name: "edited" },
+        })
+      ).status(),
+    ).toBe(200);
+    expect((await (await create()).json()).name).toBe("edited");
+    expect(
+      (await page.request.delete(path + "/" + id, { headers })).status(),
+    ).toBe(204);
+    expect((await create()).status()).toBe(404);
+  });
+  test("NUL in any project field rejects POST and PATCH without changing records", async ({
+    page,
+  }) => {
+    const headers = { Authorization: "Bearer " + (await account(page)) };
+    const valid = {
+      name: "中文🌱",
+      repository_url: "",
+      default_branch: "版本一",
+    };
+    const existing = await (
+      await page.request.post(path, { headers, data: valid })
+    ).json();
+    expect(existing).toMatchObject(valid);
+    const before = await (await page.request.get(path, { headers })).json();
+    expect(before.projects).toHaveLength(1);
+    for (const field of ["name", "repository_url", "default_branch"]) {
+      const data = { name: "changed", [field]: "hello\u0000test" };
+      expect((await page.request.post(path, { headers, data })).status()).toBe(
+        400,
+      );
+      expect(
+        (
+          await page.request.patch(path + "/" + existing.id, { headers, data })
+        ).status(),
+      ).toBe(400);
+    }
+    const unchanged = await (await page.request.get(path, { headers })).json();
+    expect(unchanged).toEqual(before);
+  });
+});

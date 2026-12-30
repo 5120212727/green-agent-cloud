@@ -25,8 +25,13 @@ export function Projects({ request }: { request: Account["projectRequest"] }) {
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
+  const creationKey = useRef("");
   const generation = useRef(0);
   function open(next: Mode, p = blank) {
+    if (next === "edit" && !p.id)
+      creationKey.current = crypto
+        .getRandomValues(new Uint32Array(4))
+        .join("-");
     setProject(p);
     setMode(next);
     setError("");
@@ -43,12 +48,16 @@ export function Projects({ request }: { request: Account["projectRequest"] }) {
       const code = e instanceof ApiError ? e.status : 0;
       setError(
         code === 409
-          ? "项目仍有活动任务，请在任务结束后再删除。"
+          ? mode === "delete"
+            ? "项目仍有活动任务，请在任务结束后再删除。"
+            : "上次创建的内容与本次不同，请取消并刷新列表，确认后再编辑。"
           : code === 404
             ? "项目不存在或无权访问，请刷新列表。"
             : code === 400
               ? "请检查项目名称、仓库地址和默认分支。"
-              : "请求失败，请刷新列表确认项目状态。",
+              : mode === "edit" && !project.id
+                ? "创建结果未确认，请保持内容不变再次保存，或取消并刷新列表。"
+                : "请求失败，请刷新列表确认项目状态。",
       );
     } finally {
       if (version === generation.current) setBusy(false);
@@ -88,6 +97,7 @@ export function Projects({ request }: { request: Account["projectRequest"] }) {
         id ? "PATCH" : "POST",
         id || undefined,
         {
+          ...(!id && { idempotency_key: creationKey.current }),
           name: name.trim(),
           repository_url: repository_url.trim(),
           default_branch: default_branch.trim(),

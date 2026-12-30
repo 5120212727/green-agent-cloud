@@ -1,10 +1,12 @@
 package api
 
 import (
+	"encoding/json"
 	"github.com/5120212727/green-agent-cloud/server/internal/model"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"strings"
 )
 
@@ -15,6 +17,11 @@ type projectInput struct {
 }
 
 func (req projectInput) changes() (map[string]any, bool) {
+	for _, field := range []*string{req.Name, req.RepositoryURL, req.DefaultBranch} {
+		if field != nil && strings.ContainsRune(*field, '\x00') {
+			return nil, false
+		}
+	}
 	values := map[string]any{}
 	if req.Name != nil {
 		if strings.TrimSpace(*req.Name) == "" {
@@ -35,7 +42,10 @@ func (req projectInput) changes() (map[string]any, bool) {
 }
 
 func (s *Server) createProject(c *gin.Context) {
-	var req projectInput
+	var req struct {
+		projectInput
+		Key *string `json:"idempotency_key" binding:"omitempty,max=128"`
+	}
 	if c.ShouldBindJSON(&req) != nil || req.Name == nil {
 		invalid(c)
 		return
@@ -51,8 +61,34 @@ func (s *Server) createProject(c *gin.Context) {
 	if req.DefaultBranch != nil {
 		project.DefaultBranch = strings.TrimSpace(*req.DefaultBranch)
 	}
-	if err := s.db.Create(&project).Error; err != nil {
-		s.failure(c, err)
+	db := s.db.WithContext(c.Request.Context())
+	if req.Key != nil {
+		if strings.TrimSpace(*req.Key) == "" || strings.ContainsRune(*req.Key, '\x00') {
+			invalid(c)
+			return
+		}
+		// Retain the initial normalized inputs even when the project is later edited.
+		payload, _ := json.Marshal([3]string{project.Name, project.RepositoryURL, project.DefaultBranch})
+		hash := digest(string(payload))
+		project.CreationKey, project.CreationHash = req.Key, &hash
+		db = db.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "owner_id"}, {Name: "creation_key"}}, DoNothing: true})
+	}
+	result := db.Create(&project)
+	if result.Error != nil {
+		s.failure(c, result.Error)
+		return
+	}
+	if result.RowsAffected == 0 {
+		var original model.Project
+		if err := ownedProjects(s.db.WithContext(c.Request.Context()), project.OwnerID).Where("creation_key = ?", *req.Key).First(&original).Error; err != nil {
+			s.failure(c, err)
+			return
+		}
+		if original.CreationHash == nil || *original.CreationHash != *project.CreationHash {
+			c.JSON(409, gin.H{"error": "project creation key reused with different input"})
+			return
+		}
+		c.JSON(200, original)
 		return
 	}
 	c.JSON(201, project)

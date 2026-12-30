@@ -3,7 +3,7 @@ import { FolderGit2, Plus, RefreshCw } from "lucide-react";
 import { ApiError } from "./api";
 import type { Account } from "./auth";
 
-type Project = {
+export type Project = {
   id: string;
   name: string;
   repository_url: string;
@@ -18,7 +18,24 @@ const blank = {
   updated_at: "",
 };
 type Mode = "list" | "view" | "edit" | "delete";
-export function Projects({ request }: { request: Account["projectRequest"] }) {
+export function Projects({
+  request: send,
+  onTasks,
+}: {
+  request: Account["request"];
+  onTasks: (id: string) => void;
+}) {
+  function request<T>(
+    method: Parameters<Account["request"]>[0],
+    id?: string,
+    body?: object,
+  ) {
+    return send<T>(
+      method,
+      id ? `projects/${encodeURIComponent(id)}` : "projects",
+      body,
+    );
+  }
   const [items, setItems] = useState<Project[]>([]);
   const [mode, setMode] = useState<Mode>("list");
   const [project, setProject] = useState(blank);
@@ -230,6 +247,7 @@ export function Projects({ request }: { request: Account["projectRequest"] }) {
                   >
                     删除项目
                   </button>
+                  <button onClick={() => onTasks(project.id)}>查看任务</button>
                   <button onClick={() => open("list")}>返回列表</button>
                 </div>
               </>

@@ -594,3 +594,45 @@ dialog::backdrop,
 .workspace-projects input:focus-visible {
   outline: 2px solid #38876a;
 }
+
+.task-page label {
+  min-width: 0;
+}
+.task-page select {
+  min-width: 0;
+  max-width: 100%;
+}
+.task-page label select {
+  max-width: min(50vw, 380px);
+}
+.task-page textarea {
+  resize: vertical;
+  border: 1px solid #cadbd1;
+  border-radius: 8px;
+  padding: 12px;
+  font: inherit;
+  color: inherit;
+}
+.task-page [role="status"] {
+  overflow-wrap: anywhere;
+}
+.task-page .list {
+  margin-top: 20px;
+}
+.task-line {
+  width: 100%;
+  text-align: left;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  padding: 18px;
+  border-bottom: 1px solid #edf1ef;
+}
+.task-line strong {
+  flex: 1 1 240px;
+}
+.task-line small {
+  color: #63776f;
+}
+.task-line:hover {
+  background: #f0faf4;
+}

@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, ApiError, type ProjectMethod } from "./api";
+import { api, ApiError, type ProjectMethod, type ResourcePath } from "./api";
 export type User = { id: string; username: string; email: string };
 export type Account = {
   user: User;
   logout: () => void;
-  projectRequest: <T>(
+  request: <T>(
     method: ProjectMethod,
-    id?: string,
+    path: ResourcePath,
     body?: object,
   ) => Promise<T>;
 };
@@ -152,9 +152,9 @@ export function AuthGate({
     );
   const credential = token;
   const revision = localStorage.getItem(revisionKey);
-  async function projectRequest<T>(
+  async function request<T>(
     method: ProjectMethod,
-    id?: string,
+    path: ResourcePath,
     body?: object,
   ): Promise<T> {
     const current = () =>
@@ -162,14 +162,7 @@ export function AuthGate({
       localStorage.getItem(revisionKey) === revision;
     if (!current()) throw new Error("Session changed");
     try {
-      const data = await api<T>(
-        id
-          ? (("projects/" + encodeURIComponent(id)) as `projects/${string}`)
-          : "projects",
-        body,
-        credential,
-        method,
-      );
+      const data = await api<T>(path, body, credential, method);
       if (!current()) throw new Error("Session changed");
       return data;
     } catch (err) {
@@ -178,7 +171,7 @@ export function AuthGate({
       throw err;
     }
   }
-  return <>{children({ user: session.user, logout, projectRequest })}</>;
+  return <>{children({ user: session.user, logout, request })}</>;
 }
 function Login({
   onLoggedIn,

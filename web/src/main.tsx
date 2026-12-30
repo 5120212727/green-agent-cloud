@@ -19,6 +19,7 @@ import {
   LogOut,
 } from "lucide-react";
 import { projects, states, tasks, type Task } from "./demo";
+import { Tasks } from "./Tasks";
 import { Projects } from "./Projects";
 import { Landscape } from "./Landscape";
 import "./style.css";
@@ -32,7 +33,8 @@ const waiting = tasks.filter((t) => t.status === 1).length;
 function current() {
   return Math.max(0, routes.indexOf(location.hash.slice(1)));
 }
-function App({ user, logout, projectRequest }: Account) {
+function App({ user, logout, request }: Account) {
+  const [projectId, choose] = useState("");
   const [page, setPage] = useState(current);
   const [open, setOpen] = useState(false);
   const [compact, setCompact] = useState(false);
@@ -111,7 +113,7 @@ function App({ user, logout, projectRequest }: Account) {
               >
                 <Icon size={19} />
                 <span>{labels[i]}</span>
-                {i === 3 && page !== 1 && <em>{waiting}</em>}
+                {i === 3 && (page === 0 || page === 3) && <em>{waiting}</em>}
               </a>
             );
           })}
@@ -144,7 +146,7 @@ function App({ user, logout, projectRequest }: Account) {
           </button>
           控制台 <ChevronRight size={14} />
           <strong>{labels[page]}</strong>
-          {page !== 1 && <span className="demo">演示数据</span>}
+          {(page === 0 || page === 3) && <span className="demo">演示数据</span>}
           <strong className="account" title={user.email}>
             {user.username}
           </strong>
@@ -191,7 +193,21 @@ function App({ user, logout, projectRequest }: Account) {
             <h1>{labels[page]}</h1>
           )}
           {page === 1 ? (
-            <Projects key={user.id} request={projectRequest} />
+            <Projects
+              key={user.id}
+              request={request}
+              onTasks={(id) => {
+                choose(id);
+                location.hash = "tasks";
+              }}
+            />
+          ) : page === 2 ? (
+            <Tasks
+              key={user.id}
+              request={request}
+              initial={projectId}
+              choose={choose}
+            />
           ) : (
             <section className="list">
               <div className="toolbar">
@@ -279,5 +295,7 @@ function App({ user, logout, projectRequest }: Account) {
   );
 }
 createRoot(document.getElementById("root")!).render(
-  <AuthGate>{(account) => <App {...account} />}</AuthGate>,
+  <AuthGate>
+    {(account) => <App key={account.user.id} {...account} />}
+  </AuthGate>,
 );

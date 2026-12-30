@@ -4,8 +4,10 @@ export class ApiError extends Error {
   }
 }
 export type ProjectMethod = "GET" | "POST" | "PATCH" | "DELETE";
+export type ResourcePath =
+  "projects" | `projects/${string}` | `tasks/${string}`;
 export function api<T>(
-  path: "projects" | `projects/${string}`,
+  path: ResourcePath,
   body: object | undefined,
   token: string,
   method: ProjectMethod,

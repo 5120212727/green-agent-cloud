@@ -92,6 +92,17 @@ func TestPhaseTwoFlow(t *testing.T) {
 	if token == "" {
 		t.Fatal("missing bearer token")
 	}
+	const me = "/api/v1/auth/me"
+	if request(router, http.MethodGet, me, "", "").code != 401 {
+		t.Fatal("anonymous session accepted")
+	}
+	current := request(router, http.MethodGet, me, token, "")
+	user, _ := current.body["user"].(map[string]any)
+	expires, _ := current.body["expires_at"].(string)
+	sessionDeadline, err := time.Parse(time.RFC3339Nano, expires)
+	if current.code != 200 || len(current.body) != 2 || len(user) != 3 || user["id"] != registered.body["id"] || user["username"] != "Alice" || user["email"] != email || err != nil || !sessionDeadline.After(time.Now()) {
+		t.Fatal("unexpected session response")
+	}
 	wrong := request(router, http.MethodPost, "/api/v1/auth/login", "", `{"email":"`+email+`","password":"wrong password"}`)
 	if wrong.code != 401 {
 		t.Fatalf("wrong password status %d", wrong.code)
@@ -217,6 +228,15 @@ func TestPhaseTwoFlow(t *testing.T) {
 	loggedOut := request(router, http.MethodPost, "/api/v1/auth/logout", token, "")
 	if loggedOut.code != 204 {
 		t.Fatalf("logout: %d", loggedOut.code)
+	}
+	if request(router, http.MethodGet, me, token, "").code != 401 {
+		t.Fatal("revoked session accepted")
+	}
+	secondLogin := request(router, http.MethodPost, "/api/v1/auth/login", "", `{"email":"`+email+`","password":"correct horse battery"}`)
+	expiredToken, _ := secondLogin.body["token"].(string)
+	update := gdb.Model(&model.Session{}).Where("token_hash = ?", digest(expiredToken)).Update("expires_at", time.Now().Add(-time.Hour))
+	if update.Error != nil || update.RowsAffected != 1 || request(router, http.MethodGet, me, expiredToken, "").code != 401 {
+		t.Fatal("expired session check failed")
 	}
 	revoked := request(router, http.MethodGet, "/api/v1/projects", token, "")
 	if revoked.code != 401 {

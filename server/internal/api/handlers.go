@@ -35,6 +35,7 @@ func (s *Server) Register(r *gin.Engine) {
 	v1.POST("/auth/register", s.register)
 	v1.POST("/auth/login", s.login)
 	private := v1.Group("", s.authenticate)
+	private.GET("/auth/me", s.currentUser)
 	private.POST("/auth/logout", s.logout)
 	private.POST("/projects", s.createProject)
 	private.GET("/projects", s.listProjects)

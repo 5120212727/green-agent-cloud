@@ -2,6 +2,17 @@ import { test, expect } from "@playwright/test";
 for (const width of [1440, 390])
   test("console " + width, async ({ page }) => {
     await page.setViewportSize({ width, height: 850 });
+    await page.route("**/api/v1/auth/me", (route) =>
+      route.fulfill({
+        json: {
+          user: { id: "demo", username: "测试用户", email: "test@example.org" },
+          expires_at: new Date(Date.now() + 3600000).toISOString(),
+        },
+      }),
+    );
+    await page.addInitScript(() =>
+      localStorage.setItem("green-agent.console.token", "demo"),
+    );
     await page.goto("/");
     await expect(page.getByText("演示数据")).toBeVisible();
     expect(await page.evaluate(() => document.body.scrollWidth)).toBe(width);

@@ -16,11 +16,12 @@ import {
   Clock3,
   X,
   PanelLeft,
-  Layers,
+  LogOut,
 } from "lucide-react";
 import { projects, states, tasks, type Task } from "./demo";
 import { Landscape } from "./Landscape";
 import "./style.css";
+import { AuthGate, type Account } from "./auth";
 
 const routes = ["overview", "projects", "tasks", "approvals"];
 const labels = ["工作概览", "项目管理", "任务列表", "审批中心"];
@@ -30,7 +31,7 @@ const waiting = tasks.filter((t) => t.status === 1).length;
 function current() {
   return Math.max(0, routes.indexOf(location.hash.slice(1)));
 }
-function App() {
+function App({ user, logout }: Account) {
   const [page, setPage] = useState(current);
   const [open, setOpen] = useState(false);
   const [compact, setCompact] = useState(false);
@@ -118,8 +119,10 @@ function App() {
           })}
         </nav>
         <div className="foot">
-          <Layers size={19} />
-          <span>本地演示空间</span>
+          <button title="退出登录" aria-label="退出登录" onClick={logout}>
+            <LogOut size={19} />
+            <span>退出登录</span>
+          </button>
         </div>
       </aside>
       <main>
@@ -144,6 +147,9 @@ function App() {
           控制台 <ChevronRight size={14} />
           <strong>{labels[page]}</strong>
           <span className="demo">演示数据</span>
+          <strong className="account" title={user.email}>
+            {user.username}
+          </strong>
         </header>
         <article>
           {page === 0 ? (
@@ -285,4 +291,6 @@ function App() {
     </div>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(
+  <AuthGate>{(account) => <App {...account} />}</AuthGate>,
+);

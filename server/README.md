@@ -6,6 +6,7 @@ Go Gin API 负责用户、项目、任务、运行记录和事件账本，独立
 
 - `POST /api/v1/auth/register` 注册用户
 - `POST /api/v1/auth/login` 登录并取得 Bearer Token
+- `GET /api/v1/auth/me` 使用 Bearer Token 查询当前用户（id、username、email）和 UTC 有效期 `expires_at`；缺失、过期或已撤销的凭据返回 401。
 - `POST /api/v1/auth/logout` 使当前 Token 失效
 - 项目增删改查，所有项目按 owner 隔离
 - `POST /api/v1/projects/{project_id}/tasks` 创建任务和 Run

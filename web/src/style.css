@@ -414,3 +414,120 @@ dialog::backdrop,
     height: 28px;
   }
 }
+.auth-screen {
+  min-height: 100vh;
+  background: #eef7f0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+.auth-card {
+  background: white;
+  border: 1px solid #dbe9df;
+  border-radius: 18px;
+  box-shadow: 0 18px 50px #1e634513;
+  width: min(420px, 100%);
+  padding: 36px;
+}
+.auth-brand {
+  color: #19362f !important;
+  margin-bottom: 36px;
+}
+.auth-card h1 {
+  font-size: 25px;
+  margin-bottom: 8px;
+}
+.auth-card p {
+  margin: 0 0 23px;
+}
+.auth-card form {
+  display: grid;
+  gap: 12px;
+}
+.auth-card input {
+  height: 44px;
+  border: 1px solid #dbe5df;
+  border-radius: 8px;
+  padding: 0 13px;
+  outline: none;
+}
+.auth-card input:focus {
+  border-color: #38876a;
+  box-shadow: 0 0 0 3px #38876a22;
+}
+.primary {
+  justify-content: center;
+  background: #11674f !important;
+  color: white !important;
+  height: 44px;
+  border-radius: 8px;
+  padding: 0 16px !important;
+  font-weight: 600;
+}
+.primary:hover {
+  background: #094935 !important;
+}
+.primary:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.switch {
+  margin: 20px auto 0;
+  color: #087755;
+  font-size: 13px;
+}
+.form-message {
+  padding: 10px;
+  border-radius: 7px;
+  background: #f3f7f4;
+  color: #526c5e;
+  font-size: 13px;
+}
+.spinner {
+  color: #59746a;
+}
+.account {
+  margin-left: 16px;
+  font-size: 13px;
+  color: #587067;
+  font-weight: 400;
+}
+.foot button {
+  width: 100%;
+  padding: 12px 0;
+  color: inherit;
+}
+.foot button:hover {
+  color: #b3facb;
+}
+.auth-card input {
+  width: 100%;
+  min-width: 0;
+}
+.auth-card {
+  min-width: 0;
+}
+.auth-card form {
+  grid-template-columns: minmax(0, 1fr);
+}
+.account {
+  max-width: 20%;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.auth-card[role="status"] button {
+  margin-top: 20px;
+}
+@media (max-width: 600px) {
+  header {
+    gap: 6px;
+    font-size: 13px;
+  }
+  .account {
+    margin-left: 0;
+  }
+  .auth-card {
+    padding: 24px;
+  }
+}

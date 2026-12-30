@@ -104,3 +104,14 @@ func (s *Server) logout(c *gin.Context) {
 	}
 	c.Status(204)
 }
+
+func (s *Server) currentUser(c *gin.Context) {
+	session := c.MustGet("session").(model.Session)
+	var user model.User
+	if err := s.db.WithContext(c.Request.Context()).Select("id", "username", "email").First(&user, "id=?", session.UserID).Error; err != nil {
+		s.failure(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(200, gin.H{"user": gin.H{"id": user.ID, "username": user.Username, "email": user.Email}, "expires_at": session.ExpiresAt.UTC()})
+}

@@ -1,8 +1,12 @@
-# Green Agent Web 控制台 · Phase6-01
+# Green Agent Web 控制台 · Phase6-02
 
-工作概览、项目管理、任务列表和审批中心使用 `src/demo.ts` 中的只读样例。页面不会访问 Go API，也不会实际批准工具调用。可直接用 `/#projects`、`/#tasks`、`/#approvals` 访问对应页面。
+工作概览、项目管理、任务列表和审批中心使用 `src/demo.ts` 中的只读样例。注册、登录、退出和会话校验使用真实 Go API。审批操作仍为只读。登录后可用 `/#projects`、`/#tasks`、`/#approvals` 访问对应页面。
 
 ## 本地预览
+
+先按照 [服务端说明](../server/README.md) 启动 PostgreSQL 和 Go API。仅验证认证时无需 Worker、RabbitMQ 或 Runtime。Vite 开发和预览服务器将 `/api/v1` 转发到 `http://127.0.0.1:8080`，可在启动前设置 `GREEN_API_ORIGIN` 覆盖。生产环境需配置同源反向代理。
+
+浏览器将 Bearer Token 保存到同源 localStorage，刷新后先请求 `/auth/me`，验证成功后打开原页面。窗口重新聚焦以及每隔一分钟都会复查。网络中断时可重连；退出会同步清除同源标签页的登录状态。如果撤销请求失败，服务端会话可能仍有效至过期。
 
 使用 Node.js 20.19+ 或 22.12+，在仓库根目录执行：
 
@@ -30,4 +34,10 @@ $env:BROWSER_CHANNEL = 'msedge'
 npm.cmd test
 ```
 
-Playwright 自动在 127.0.0.1:4178 启动临时开发服务器，请保持该端口空闲。测试使用桌面和手机宽度验证搜索、弹窗、审批入口、项目筛选和后退导航。测试不需要数据库或 Runtime。
+Playwright 自动在 127.0.0.1:4178 启动临时开发服务器，请保持该端口空闲。测试使用桌面和手机宽度验证搜索、弹窗、审批入口、项目筛选和后退导航。默认使用模拟会话，无需数据库。真实联调会创建账号，请仅指向隔离测试库对应的 API，在 web 目录执行：
+
+```powershell
+$env:GREEN_AUTH_E2E = "1"
+$env:GREEN_API_ORIGIN = "http://127.0.0.1:18062"
+npm.cmd test
+```

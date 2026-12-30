@@ -3,6 +3,13 @@ export class ApiError extends Error {
     super("HTTP " + status);
   }
 }
+export type ProjectMethod = "GET" | "POST" | "PATCH" | "DELETE";
+export function api<T>(
+  path: "projects" | `projects/${string}`,
+  body: object | undefined,
+  token: string,
+  method: ProjectMethod,
+): Promise<T>;
 export function api(
   path: "auth/logout",
   body: object,
@@ -17,12 +24,13 @@ export async function api(
   path: string,
   body?: object,
   token?: string,
+  method?: ProjectMethod,
 ): Promise<unknown> {
   const headers = new Headers();
   if (token) headers.set("Authorization", "Bearer " + token);
   if (body) headers.set("Content-Type", "application/json");
   const response = await fetch("/api/v1/" + path, {
-    method: body ? "POST" : "GET",
+    method: method ?? (body ? "POST" : "GET"),
     headers,
     body: JSON.stringify(body),
     cache: "no-store",

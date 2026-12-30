@@ -19,6 +19,7 @@ import {
   LogOut,
 } from "lucide-react";
 import { projects, states, tasks, type Task } from "./demo";
+import { Projects } from "./Projects";
 import { Landscape } from "./Landscape";
 import "./style.css";
 import { AuthGate, type Account } from "./auth";
@@ -31,18 +32,16 @@ const waiting = tasks.filter((t) => t.status === 1).length;
 function current() {
   return Math.max(0, routes.indexOf(location.hash.slice(1)));
 }
-function App({ user, logout }: Account) {
+function App({ user, logout, projectRequest }: Account) {
   const [page, setPage] = useState(current);
   const [open, setOpen] = useState(false);
   const [compact, setCompact] = useState(false);
   const [query, setQuery] = useState("");
-  const [project, setProject] = useState("");
   const [status, setStatus] = useState("");
   const [selected, select] = useState<Task>();
   const dialog = useRef<HTMLDialogElement>(null);
   function reset() {
     setQuery("");
-    setProject("");
     setStatus("");
   }
   useEffect(() => {
@@ -70,7 +69,6 @@ function App({ user, logout }: Account) {
   const rows = tasks.filter(
     (t) =>
       (page !== 3 || t.status === 1) &&
-      (!project || t.project === project) &&
       (!status || states[t.status] === status) &&
       [t.title, t.project, "#" + t.id]
         .join(" ")
@@ -113,7 +111,7 @@ function App({ user, logout }: Account) {
               >
                 <Icon size={19} />
                 <span>{labels[i]}</span>
-                {i === 3 && <em>{waiting}</em>}
+                {i === 3 && page !== 1 && <em>{waiting}</em>}
               </a>
             );
           })}
@@ -146,7 +144,7 @@ function App({ user, logout }: Account) {
           </button>
           控制台 <ChevronRight size={14} />
           <strong>{labels[page]}</strong>
-          <span className="demo">演示数据</span>
+          {page !== 1 && <span className="demo">演示数据</span>}
           <strong className="account" title={user.email}>
             {user.username}
           </strong>
@@ -192,75 +190,64 @@ function App({ user, logout }: Account) {
           ) : (
             <h1>{labels[page]}</h1>
           )}
-          {page === 1 && (
-            <div className="projects">
-              {projects.map((p) => (
-                <button
-                  key={p}
-                  aria-pressed={project === p}
-                  onClick={() => setProject(project === p ? "" : p)}
-                >
-                  <FolderGit2 size={21} />
-                  <strong>{p}</strong>
-                  {tasks.filter((t) => t.project === p).length} 个任务
+          {page === 1 ? (
+            <Projects key={user.id} request={projectRequest} />
+          ) : (
+            <section className="list">
+              <div className="toolbar">
+                <h2>
+                  {page === 3
+                    ? "待审批调用"
+                    : page === 0
+                      ? "最近任务"
+                      : "任务记录"}
+                </h2>
+                <label>
+                  <Search size={17} />
+                  <input
+                    type="search"
+                    aria-label="搜索任务"
+                    placeholder="搜索任务或项目"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                  />
+                </label>
+                {page !== 3 && (
+                  <select
+                    aria-label="任务状态"
+                    value={status}
+                    onChange={(e) => setStatus(e.target.value)}
+                  >
+                    <option value="">全部状态</option>
+                    {states.map((s) => (
+                      <option key={s}>{s}</option>
+                    ))}
+                  </select>
+                )}
+              </div>
+              <div className="row heading">
+                <span>任务名称</span>
+                <span>所属项目</span>
+                <span>状态</span>
+                <span>更新时间</span>
+              </div>
+              {rows.map((t) => (
+                <button key={t.id} className="row" onClick={() => select(t)}>
+                  <strong>{t.title}</strong>
+                  <span>{t.project}</span>
+                  <em className={"s" + t.status}>{states[t.status]}</em>
+                  <span>{t.time}</span>
+                  <ChevronRight size={16} />
                 </button>
               ))}
-            </div>
-          )}
-          <section className="list">
-            <div className="toolbar">
-              <h2>
-                {page === 3
-                  ? "待审批调用"
-                  : page === 0
-                    ? "最近任务"
-                    : "任务记录"}
-              </h2>
-              <label>
-                <Search size={17} />
-                <input
-                  type="search"
-                  aria-label="搜索任务"
-                  placeholder="搜索任务或项目"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                />
-              </label>
-              {page !== 3 && (
-                <select
-                  aria-label="任务状态"
-                  value={status}
-                  onChange={(e) => setStatus(e.target.value)}
-                >
-                  <option value="">全部状态</option>
-                  {states.map((s) => (
-                    <option key={s}>{s}</option>
-                  ))}
-                </select>
+              {!rows.length && (
+                <div className="empty">
+                  没有匹配的任务 <button onClick={reset}>清除筛选</button>
+                </div>
               )}
-            </div>
-            <div className="row heading">
-              <span>任务名称</span>
-              <span>所属项目</span>
-              <span>状态</span>
-              <span>更新时间</span>
-            </div>
-            {rows.map((t) => (
-              <button key={t.id} className="row" onClick={() => select(t)}>
-                <strong>{t.title}</strong>
-                <span>{t.project}</span>
-                <em className={"s" + t.status}>{states[t.status]}</em>
-                <span>{t.time}</span>
-                <ChevronRight size={16} />
-              </button>
-            ))}
-            {!rows.length && (
-              <div className="empty">
-                没有匹配的任务 <button onClick={reset}>清除筛选</button>
-              </div>
-            )}
-            <footer>共 {rows.length} 条记录</footer>
-          </section>
+              <footer>共 {rows.length} 条记录</footer>
+            </section>
+          )}
         </article>
       </main>
       <dialog

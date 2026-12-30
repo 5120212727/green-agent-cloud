@@ -1,7 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, ApiError } from "./api";
+import { api, ApiError, type ProjectMethod } from "./api";
 export type User = { id: string; username: string; email: string };
-export type Account = { user: User; logout: () => void };
+export type Account = {
+  user: User;
+  logout: () => void;
+  projectRequest: <T>(
+    method: ProjectMethod,
+    id?: string,
+    body?: object,
+  ) => Promise<T>;
+};
 const key = "green-agent.console.token";
 // An empty token before and after another tab's login/logout is not the same state.
 const revisionKey = "green-agent.console.auth-revision";
@@ -142,7 +150,35 @@ export function AuthGate({
         </div>
       </div>
     );
-  return <>{children({ user: session.user, logout })}</>;
+  const credential = token;
+  const revision = localStorage.getItem(revisionKey);
+  async function projectRequest<T>(
+    method: ProjectMethod,
+    id?: string,
+    body?: object,
+  ): Promise<T> {
+    const current = () =>
+      localStorage.getItem(key) === credential &&
+      localStorage.getItem(revisionKey) === revision;
+    if (!current()) throw new Error("Session changed");
+    try {
+      const data = await api<T>(
+        id
+          ? (("projects/" + encodeURIComponent(id)) as `projects/${string}`)
+          : "projects",
+        body,
+        credential,
+        method,
+      );
+      if (!current()) throw new Error("Session changed");
+      return data;
+    } catch (err) {
+      if (current() && err instanceof ApiError && err.status === 401)
+        clear(credential, "会话已失效，请重新登录");
+      throw err;
+    }
+  }
+  return <>{children({ user: session.user, logout, projectRequest })}</>;
 }
 function Login({
   onLoggedIn,

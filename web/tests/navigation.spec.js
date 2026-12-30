@@ -13,6 +13,9 @@ for (const width of [1440, 390])
     await page.addInitScript(() =>
       localStorage.setItem("green-agent.console.token", "demo"),
     );
+    await page.route("**/api/v1/projects", (route) =>
+      route.fulfill({ json: { projects: [] } }),
+    );
     await page.goto("/");
     await expect(page.getByText("演示数据")).toBeVisible();
     expect(await page.evaluate(() => document.body.scrollWidth)).toBe(width);
@@ -25,8 +28,9 @@ for (const width of [1440, 390])
     await expect(page.locator("button.row")).toHaveCount(1);
     if (width < 900) await page.getByLabel("打开导航").click();
     await page.getByRole("link", { name: "项目管理" }).click();
-    await page.locator(".projects button").first().click();
-    await expect(page.locator("button.row")).toHaveCount(3);
+    await expect(page.getByText(/暂无项目/)).toBeVisible();
+    await expect(page.locator("button.row,.demo")).toHaveCount(0);
+    expect(await page.evaluate(() => document.body.scrollWidth)).toBe(width);
     await page.goBack();
     await expect(page.locator("h1")).toHaveText("审批中心");
   });

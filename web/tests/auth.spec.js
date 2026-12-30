@@ -97,3 +97,121 @@ test("registration, deep link, recovery and shared logout against Go API", async
   await page.reload();
   await heading(page, "欢迎回来");
 });
+
+// Hold a successful response after the server has already processed the request.
+async function hold(page, endpoint) {
+  let release, arrived;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const ready = new Promise((resolve) => {
+    arrived = resolve;
+  });
+  await page.route(
+    "**/auth/" + endpoint,
+    async (route) => {
+      const response = await route.fetch();
+      arrived(response.status());
+      await gate;
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  return { ready, release };
+}
+async function loginAs(page, name) {
+  const data = {
+    username: name,
+    email: randomUUID() + "@example.org",
+    password: "console-test-123",
+  };
+  const res = await page.request.post("/api/v1/auth/register", { data });
+  expect(res.status()).toBe(201);
+  await page.getByLabel("邮箱").fill(data.email);
+  await page.getByLabel("密码").fill(data.password);
+  await click(page, "登录");
+}
+
+test.describe("cross-tab session ordering", () => {
+  test.skip(
+    process.env.GREEN_AUTH_E2E !== "1",
+    "requires a disposable API database",
+  );
+  for (const logout of [true, false])
+    test(
+      "late login after " + (logout ? "logout" : "account change"),
+      async ({ page, context }) => {
+        const tab = await context.newPage();
+        await page.goto("/#tasks");
+        await tab.goto("/#projects");
+        const delayed = await hold(page, "login");
+        await loginAs(page, "Alice");
+        expect(await delayed.ready).toBe(200);
+        await loginAs(tab, "Bob");
+        for (const p of [page, tab])
+          await expect(p.locator(".account")).toHaveText("Bob");
+        if (logout) {
+          const done = tab.waitForResponse("**/auth/logout");
+          await click(tab, "退出登录");
+          expect((await done).status()).toBe(204);
+          for (const p of [page, tab]) await heading(p, "欢迎回来");
+        }
+        const discarded = page.waitForResponse("**/auth/logout", {
+          timeout: 5000,
+        });
+        delayed.release();
+        expect((await discarded).status()).toBe(204);
+        for (const p of [page, tab]) {
+          expect(
+            await p.evaluate((k) => localStorage.getItem(k) === null, key),
+          ).toBe(logout);
+          await p.reload();
+          if (logout) await heading(p, "欢迎回来");
+          else await expect(p.locator(".account")).toHaveText("Bob");
+        }
+      },
+    );
+  for (const reconnect of [true, false])
+    test(
+      "logout during " + (reconnect ? "reconnection" : "session refresh"),
+      async ({ page, context }) => {
+        const tab = await context.newPage();
+        await tab.goto("/#projects");
+        await loginAs(tab, "Bob");
+        await heading(tab, "项目管理");
+        if (!reconnect) {
+          await page.goto("/#tasks");
+          await heading(page, "任务列表");
+        }
+        const delayed = await hold(page, "me");
+        if (reconnect) {
+          await page.route("**/auth/me", (route) => route.abort(), {
+            times: 1,
+          });
+          await page.goto("/#tasks");
+          await click(page, "重新连接");
+        } else
+          await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        expect(await delayed.ready).toBe(200);
+        await click(tab, "退出登录");
+        await heading(page, "欢迎回来");
+        const delivered = page.waitForResponse("**/auth/me");
+        delayed.release();
+        await (await delivered).finished();
+        await page.evaluate(
+          () =>
+            new Promise((resolve) =>
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => resolve()),
+              ),
+            ),
+        );
+        for (const p of [page, tab]) {
+          await heading(p, "欢迎回来");
+          expect(
+            await p.evaluate((k) => localStorage.getItem(k) === null, key),
+          ).toBe(true);
+        }
+      },
+    );
+});

@@ -1,8 +1,18 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, ApiError } from "./api";
 export type User = { id: string; username: string; email: string };
 export type Account = { user: User; logout: () => void };
 const key = "green-agent.console.token";
+// An empty token before and after another tab's login/logout is not the same state.
+const revisionKey = "green-agent.console.auth-revision";
+function persist(token: string | null) {
+  localStorage.setItem(
+    revisionKey,
+    crypto.getRandomValues(new Uint32Array(4)).join("-"),
+  );
+  if (token) localStorage.setItem(key, token);
+  else localStorage.removeItem(key);
+}
 type Session = { user: User; expires_at: string };
 export function AuthGate({
   children,
@@ -22,7 +32,7 @@ export function AuthGate({
   }
   function clear(value: string, message: string) {
     if (localStorage.getItem(key) !== value) return;
-    localStorage.removeItem(key);
+    persist(null);
     change(null);
     setNotice(message);
   }
@@ -103,7 +113,7 @@ export function AuthGate({
       <Login
         notice={notice}
         onLoggedIn={(value) => {
-          localStorage.setItem(key, value);
+          persist(value);
           change(value);
         }}
       />
@@ -147,6 +157,13 @@ function Login({
   const [username, setUsername] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (mode === "register" && !username.trim()) {
@@ -166,12 +183,24 @@ function Login({
         setMessage("账号已创建，请登录");
         setMode("login");
       } else {
+        const revision = localStorage.getItem(revisionKey);
         const result = await api<{ token: string; user: User }>("auth/login", {
           email,
           password,
         });
         if (!result.token) throw new Error("missing token");
-        if (!localStorage.getItem(key)) onLoggedIn(result.token);
+        const current = localStorage.getItem(key);
+        if (
+          !mounted.current ||
+          current ||
+          revision !== localStorage.getItem(revisionKey)
+        ) {
+          // Only revoke the discarded response's own session.
+          if (current !== result.token)
+            void api("auth/logout", {}, result.token).catch(() => {});
+          return;
+        }
+        onLoggedIn(result.token);
       }
     } catch (err) {
       setMessage(
